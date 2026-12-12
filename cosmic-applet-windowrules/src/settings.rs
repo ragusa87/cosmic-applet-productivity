@@ -11,8 +11,10 @@ use uuid::Uuid;
 use crate::apply;
 use crate::cap_exceptions::{CapException, default_cap_exceptions};
 use crate::config::{APP_ID, Config};
-use crate::models::{Rule, WorkspaceTarget};
-use crate::wayland::{ToplevelSnapshot, WlEvent, WlSender, WorkspaceSnapshot, run as wl_run};
+use crate::models::{OutputSelector, Rule, WorkspaceTarget};
+use crate::wayland::{
+    OutputSnapshot, ToplevelSnapshot, WlEvent, WlSender, WorkspaceSnapshot, run as wl_run,
+};
 
 pub fn run() -> iced::Result {
     let settings = cosmic::app::Settings::default().size(Size::new(680.0, 600.0));
@@ -25,6 +27,7 @@ pub struct SettingsApp {
     config: Config,
     workspaces: Vec<WorkspaceSnapshot>,
     toplevels: Vec<ToplevelSnapshot>,
+    outputs: Vec<OutputSnapshot>,
     // Both label vectors start with a synthetic "pick…" entry at index 0 so
     // the dropdown always has something visible to render when nothing real
     // is selected. The real items live at index 1..=N.
@@ -54,6 +57,7 @@ struct TryResultEntry {
 enum TryOutcome {
     Moved { count: usize, target: String },
     NoMatch,
+    NoMonitor(String),
     NoSender,
 }
 
@@ -93,6 +97,52 @@ impl FormMode {
     }
 }
 
+/// How the rule editor picks the target monitor. `Connector` is the legacy
+/// exact-port match; the rest map onto an [`OutputSelector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonitorMatch {
+    Connector,
+    Portrait,
+    Landscape,
+    Builtin,
+    External,
+    MakeModel,
+}
+
+impl MonitorMatch {
+    const ALL: [Self; 6] = [
+        Self::Connector,
+        Self::Portrait,
+        Self::Landscape,
+        Self::Builtin,
+        Self::External,
+        Self::MakeModel,
+    ];
+    const LABELS: [&'static str; 6] = [
+        "This connector (port)",
+        "Any portrait monitor",
+        "Any landscape monitor",
+        "The built-in screen",
+        "Any external monitor",
+        "This make and model",
+    ];
+
+    fn from_rule(rule: &Rule) -> Self {
+        match &rule.output_selector {
+            None => Self::Connector,
+            Some(OutputSelector::Portrait) => Self::Portrait,
+            Some(OutputSelector::Landscape) => Self::Landscape,
+            Some(OutputSelector::Builtin) => Self::Builtin,
+            Some(OutputSelector::External) => Self::External,
+            Some(OutputSelector::MakeModel { .. }) => Self::MakeModel,
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Form {
     app_id: String,
@@ -101,6 +151,7 @@ struct Form {
     picked_toplevel_idx: Option<usize>, // index into `toplevels`
     switch_to_workspace: bool,
     skip_empty_title: bool,
+    monitor_match: MonitorMatch,
     mode: FormMode,
 }
 
@@ -114,6 +165,7 @@ impl Default for Form {
             picked_toplevel_idx: None,
             switch_to_workspace: false,
             skip_empty_title: true,
+            monitor_match: MonitorMatch::Connector,
             mode: FormMode::Idle,
         }
     }
@@ -128,6 +180,7 @@ pub enum Msg {
     FormPickToplevel(usize),
     /// Receives the dropdown's label-index (0 = the synthetic placeholder).
     FormPickWorkspace(usize),
+    FormMonitorMatch(usize),
     FormSwitchToWorkspace(bool),
     FormSkipEmptyTitle(bool),
     StartCreate,
@@ -224,6 +277,7 @@ impl cosmic::Application for SettingsApp {
                     col = col.push(rule_row(
                         r,
                         &self.workspaces,
+                        &self.outputs,
                         idx,
                         total,
                         form_open,
@@ -255,6 +309,7 @@ impl cosmic::Application for SettingsApp {
             .into()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
             Msg::WlEvt(ev) => self.on_wl(ev),
@@ -277,6 +332,11 @@ impl cosmic::Application for SettingsApp {
                     self.form.workspace_idx = None;
                 } else {
                     self.form.workspace_idx = Some(label_idx - 1);
+                }
+            }
+            Msg::FormMonitorMatch(idx) => {
+                if let Some(m) = MonitorMatch::ALL.get(idx) {
+                    self.form.monitor_match = *m;
                 }
             }
             Msg::FormSwitchToWorkspace(v) => self.form.switch_to_workspace = v,
@@ -368,10 +428,12 @@ impl SettingsApp {
             WlEvent::Snapshot {
                 workspaces,
                 toplevels,
+                outputs,
                 ..
             } => {
                 self.workspaces = workspaces;
                 self.toplevels = toplevels;
+                self.outputs = outputs;
                 self.refresh_labels();
             }
             WlEvent::Ready { cmd_tx, .. } => {
@@ -394,7 +456,7 @@ impl SettingsApp {
         }
         self.toplevel_labels = tl;
 
-        self.ws_choices = build_ws_choices(&self.workspaces, self.editing_rule());
+        self.ws_choices = build_ws_choices(&self.workspaces, &self.outputs, self.editing_rule());
         let ws_count = self.ws_choices.len();
         let mut ws = Vec::with_capacity(ws_count + 1);
         ws.push(if ws_count == 0 {
@@ -434,7 +496,13 @@ impl SettingsApp {
             return;
         };
         let target = choice.target.clone();
-        let target_output = choice.output.clone();
+        let (target_output, output_selector) = match self.selector_for(choice) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = Some(Status::error(e));
+                return;
+            }
+        };
         let title = self.form.title_contains.trim();
         let title_contains = if title.is_empty() {
             None
@@ -446,6 +514,7 @@ impl SettingsApp {
         let mut candidate = Rule::new(&app_id, target.clone());
         candidate.title_contains.clone_from(&title_contains);
         candidate.target_output.clone_from(&target_output);
+        candidate.output_selector.clone_from(&output_selector);
         candidate.switch_to_workspace = self.form.switch_to_workspace;
         candidate.skip_empty_title = self.form.skip_empty_title;
 
@@ -478,6 +547,7 @@ impl SettingsApp {
                 r.title_contains = title_contains;
                 r.target = target;
                 r.target_output = target_output;
+                r.output_selector = output_selector;
                 r.switch_to_workspace = self.form.switch_to_workspace;
                 r.skip_empty_title = self.form.skip_empty_title;
                 self.try_results.remove(&id);
@@ -515,19 +585,64 @@ impl SettingsApp {
             picked_toplevel_idx: None,
             switch_to_workspace: rule.switch_to_workspace,
             skip_empty_title: rule.skip_empty_title,
+            monitor_match: MonitorMatch::from_rule(&rule),
             mode: FormMode::Editing(id),
         };
         // Rebuild the choices now that we're editing: `build_ws_choices` keeps
         // the rule's saved destination selectable even if its monitor is
         // disconnected (a synthetic "not connected" entry), so the dropdown can
         // point at it and the rule can be saved unchanged. Resolve the index by
-        // exact (target, output) match — the entry is guaranteed present.
+        // the same predicate — the entry is guaranteed present.
         self.refresh_labels();
         self.form.workspace_idx = self
             .ws_choices
             .iter()
-            .position(|c| c.target == rule.target && c.output == rule.target_output);
+            .position(|c| choice_matches_rule(c, &rule, &self.outputs));
         self.status = Some(Status::info(format!("Editing rule for {}", rule.app_id)));
+    }
+
+    /// Turn the form's monitor choice into the rule's `(target_output,
+    /// output_selector)` pair.
+    fn selector_for(
+        &self,
+        choice: &WsChoice,
+    ) -> Result<(Option<String>, Option<OutputSelector>), String> {
+        let sel = match self.form.monitor_match {
+            MonitorMatch::Connector => return Ok((choice.output.clone(), None)),
+            MonitorMatch::Portrait => OutputSelector::Portrait,
+            MonitorMatch::Landscape => OutputSelector::Landscape,
+            MonitorMatch::Builtin => OutputSelector::Builtin,
+            MonitorMatch::External => OutputSelector::External,
+            MonitorMatch::MakeModel => {
+                let live = choice
+                    .output
+                    .as_deref()
+                    .and_then(|n| self.outputs.iter().find(|o| o.name == n));
+                match live {
+                    Some(o) if o.make.is_empty() && o.model.is_empty() => {
+                        return Err(format!(
+                            "{} doesn't report a make or model; match it another way.",
+                            o.name
+                        ));
+                    }
+                    Some(o) => OutputSelector::MakeModel {
+                        make: o.make.clone(),
+                        model: o.model.clone(),
+                    },
+                    // The saved destination's monitor is unplugged: keep the
+                    // make and model the rule already has.
+                    None => match self.editing_rule().and_then(|r| r.output_selector.clone()) {
+                        Some(mm @ OutputSelector::MakeModel { .. }) if choice.synthetic => mm,
+                        _ => {
+                            return Err("Pick a workspace on a connected monitor to read \
+                                        its make and model."
+                                .to_owned());
+                        }
+                    },
+                }
+            }
+        };
+        Ok((None, Some(sel)))
     }
 
     fn delete_rule(&mut self, id: Uuid) {
@@ -595,17 +710,25 @@ impl SettingsApp {
             return Task::none();
         };
         let outcome = match self.sender.as_ref() {
-            Some(sender) => {
-                let count = apply::apply_rule(&rule, &self.toplevels, sender, true);
-                if count == 0 {
-                    TryOutcome::NoMatch
-                } else {
-                    TryOutcome::Moved {
-                        count,
-                        target: render_target(&rule, &self.workspaces),
-                    }
-                }
-            }
+            Some(sender) => match apply::apply_rule(
+                &rule,
+                &self.toplevels,
+                &self.workspaces,
+                &self.outputs,
+                sender,
+                true,
+            ) {
+                None => TryOutcome::NoMonitor(
+                    rule.output_selector
+                        .as_ref()
+                        .map_or_default(OutputSelector::describe),
+                ),
+                Some(0) => TryOutcome::NoMatch,
+                Some(count) => TryOutcome::Moved {
+                    count,
+                    target: render_target(&rule, &self.workspaces, &self.outputs),
+                },
+            },
             None => TryOutcome::NoSender,
         };
 
@@ -669,6 +792,37 @@ impl SettingsApp {
         let pick_section = labeled_picker("Pick an open window (autofills App ID)", pick.into());
         let ws_section = labeled_picker("Target workspace", ws_pick.into());
 
+        let monitor_pick = dropdown(
+            &MonitorMatch::LABELS,
+            Some(self.form.monitor_match.index()),
+            Msg::FormMonitorMatch,
+        );
+        let monitor_hint = match self.form.monitor_match {
+            MonitorMatch::Connector => {
+                "Uses the monitor of the workspace picked above, by port name. \
+                 The rule stops matching if that monitor is plugged into another port."
+            }
+            MonitorMatch::MakeModel => {
+                "Reads the make and model of the workspace's monitor above, so \
+                 the rule follows that monitor to any port."
+            }
+            _ => {
+                "Only the workspace is taken from the pick above; the monitor is \
+                 whichever connected one fits (lowest port name if several do). \
+                 When none fits, the rule is skipped and the next one is tried."
+            }
+        };
+        let monitor_section = container(
+            Column::new()
+                .spacing(4)
+                .push(text::caption("Match monitor by"))
+                .push(monitor_pick)
+                .push(text::caption(monitor_hint)),
+        )
+        .padding(8)
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::Card);
+
         let switch_toggle = toggler(self.form.switch_to_workspace)
             .label("Switch to the chosen workspace".to_owned())
             .on_toggle(Msg::FormSwitchToWorkspace);
@@ -697,6 +851,7 @@ impl SettingsApp {
             .push(app_id)
             .push(title)
             .push(ws_section)
+            .push(monitor_section)
             .push(switch_toggle)
             .push(skip_empty_toggle)
             .push(status)
@@ -890,13 +1045,14 @@ fn pin_workspace_tip<'a>() -> Element<'a, Msg> {
 fn rule_row<'a>(
     r: &'a Rule,
     workspaces: &'a [WorkspaceSnapshot],
+    outputs: &'a [OutputSnapshot],
     idx: usize,
     total: usize,
     form_open: bool,
     editing_id: Option<Uuid>,
     try_outcome: Option<&TryOutcome>,
 ) -> Element<'a, Msg> {
-    let target_str = render_target(r, workspaces);
+    let target_str = render_target(r, workspaces, outputs);
     let switch_suffix = if r.switch_to_workspace {
         "  + switch"
     } else {
@@ -987,6 +1143,7 @@ fn try_outcome_caption<'a>(outcome: &TryOutcome) -> Element<'a, Msg> {
             text::caption(format!("Moved {count} {noun} to workspace {target}.")).into()
         }
         TryOutcome::NoMatch => text::caption("No matching windows.").into(),
+        TryOutcome::NoMonitor(what) => text::caption(format!("No {what} connected.")).into(),
         TryOutcome::NoSender => text::caption("Wayland not ready — try again in a moment.")
             .class(cosmic::theme::Text::Custom(error_text_style))
             .into(),
@@ -996,7 +1153,18 @@ fn try_outcome_caption<'a>(outcome: &TryOutcome) -> Element<'a, Msg> {
 // Prefer the rule's saved `target_output` (authoritative on multi-monitor
 // setups where two workspaces can share a name); fall back to the live snapshot
 // for rules persisted before `target_output` existed.
-fn render_target(rule: &Rule, workspaces: &[WorkspaceSnapshot]) -> String {
+fn render_target(
+    rule: &Rule,
+    workspaces: &[WorkspaceSnapshot],
+    outputs: &[OutputSnapshot],
+) -> String {
+    if let Some(sel) = &rule.output_selector {
+        let now = match crate::decide::resolve_output(rule, workspaces, outputs) {
+            crate::decide::Resolved::On(out) => out.to_owned(),
+            _ => "none connected".to_owned(),
+        };
+        return format!("{} on {} ({now})", rule.target.display(), sel.describe());
+    }
     let output = rule.target_output.clone().or_else(|| {
         workspaces
             .iter()
@@ -1039,13 +1207,40 @@ struct WsChoice {
     label: String,
     target: WorkspaceTarget,
     output: Option<String>,
+    /// The editing rule's saved destination, kept because no live workspace
+    /// fits it.
+    synthetic: bool,
+}
+
+/// Whether `choice` is where `rule` sends windows. For a selector rule any
+/// live workspace with the right target on a monitor the selector accepts
+/// qualifies.
+fn choice_matches_rule(choice: &WsChoice, rule: &Rule, outputs: &[OutputSnapshot]) -> bool {
+    if choice.target != rule.target {
+        return false;
+    }
+    match &rule.output_selector {
+        None => choice.output == rule.target_output,
+        Some(sel) => {
+            choice.synthetic
+                || choice
+                    .output
+                    .as_deref()
+                    .and_then(|n| outputs.iter().find(|o| o.name == n))
+                    .is_some_and(|o| sel.matches(o))
+        }
+    }
 }
 
 /// Build the ordered dropdown choices: every live workspace, plus — when
 /// `editing`'s destination isn't among them (e.g. its monitor is unplugged) — a
 /// trailing "not connected" entry for that saved destination. Pure so it can be
 /// unit-tested.
-fn build_ws_choices(workspaces: &[WorkspaceSnapshot], editing: Option<&Rule>) -> Vec<WsChoice> {
+fn build_ws_choices(
+    workspaces: &[WorkspaceSnapshot],
+    outputs: &[OutputSnapshot],
+    editing: Option<&Rule>,
+) -> Vec<WsChoice> {
     let mut choices: Vec<WsChoice> = workspaces
         .iter()
         .map(|w| {
@@ -1066,6 +1261,7 @@ fn build_ws_choices(workspaces: &[WorkspaceSnapshot], editing: Option<&Rule>) ->
                 label,
                 target,
                 output: w.output_name.clone(),
+                synthetic: false,
             }
         })
         .collect();
@@ -1073,20 +1269,22 @@ fn build_ws_choices(workspaces: &[WorkspaceSnapshot], editing: Option<&Rule>) ->
     if let Some(rule) = editing {
         let present = choices
             .iter()
-            .any(|c| c.target == rule.target && c.output == rule.target_output);
+            .any(|c| choice_matches_rule(c, rule, outputs));
         if !present {
             let name = match &rule.target {
                 WorkspaceTarget::ByName(n) => format!("Workspace {n}"),
                 WorkspaceTarget::ByIndex(i) => format!("Workspace {}", i + 1),
             };
-            let label = match &rule.target_output {
-                Some(out) => format!("{name}  ({out})  — not connected"),
-                None => format!("{name}  — not connected"),
+            let label = match (&rule.output_selector, &rule.target_output) {
+                (Some(sel), _) => format!("{name}  — no {} connected", sel.describe()),
+                (None, Some(out)) => format!("{name}  ({out})  — not connected"),
+                (None, None) => format!("{name}  — not connected"),
             };
             choices.push(WsChoice {
                 label,
                 target: rule.target.clone(),
                 output: rule.target_output.clone(),
+                synthetic: true,
             });
         }
     }
@@ -1095,9 +1293,9 @@ fn build_ws_choices(workspaces: &[WorkspaceSnapshot], editing: Option<&Rule>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{WsChoice, build_ws_choices};
-    use crate::models::{Rule, WorkspaceTarget};
-    use crate::wayland::WorkspaceSnapshot;
+    use super::{WsChoice, build_ws_choices, choice_matches_rule};
+    use crate::models::{OutputSelector, Rule, WorkspaceTarget};
+    use crate::wayland::{OutputSnapshot, WorkspaceSnapshot};
 
     fn ws(name: &str, index: u32, output: Option<&str>) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
@@ -1118,7 +1316,48 @@ mod tests {
     fn resolve(choices: &[WsChoice], rule: &Rule) -> Option<usize> {
         choices
             .iter()
-            .position(|c| c.target == rule.target && c.output == rule.target_output)
+            .position(|c| choice_matches_rule(c, rule, &[]))
+    }
+
+    fn out(name: &str, portrait: bool) -> OutputSnapshot {
+        OutputSnapshot {
+            name: name.into(),
+            make: "Acme".into(),
+            model: "27X".into(),
+            description: None,
+            portrait,
+            builtin: crate::wayland::is_builtin_connector(name),
+        }
+    }
+
+    #[test]
+    fn selector_rule_preselects_live_workspace_on_matching_monitor() {
+        let live = vec![ws("1", 0, Some("eDP-1")), ws("1", 0, Some("DP-2"))];
+        let outputs = [out("eDP-1", false), out("DP-2", true)];
+        let mut editing = rule_on(WorkspaceTarget::ByName("1".into()), None);
+        editing.output_selector = Some(OutputSelector::Portrait);
+
+        let choices = build_ws_choices(&live, &outputs, Some(&editing));
+
+        assert_eq!(choices.len(), 2);
+        let idx = choices
+            .iter()
+            .position(|c| choice_matches_rule(c, &editing, &outputs));
+        assert_eq!(idx, Some(1));
+    }
+
+    #[test]
+    fn selector_rule_without_matching_monitor_synthesizes() {
+        let live = vec![ws("1", 0, Some("eDP-1"))];
+        let outputs = [out("eDP-1", false)];
+        let mut editing = rule_on(WorkspaceTarget::ByName("1".into()), None);
+        editing.output_selector = Some(OutputSelector::Portrait);
+
+        let choices = build_ws_choices(&live, &outputs, Some(&editing));
+
+        assert_eq!(choices.len(), 2);
+        assert!(choices[1].synthetic);
+        assert!(choices[1].label.contains("no portrait monitor connected"));
     }
 
     #[test]
@@ -1127,7 +1366,7 @@ mod tests {
         let live = vec![ws("1", 0, Some("eDP-1"))];
         let editing = rule_on(WorkspaceTarget::ByName("1".into()), Some("DP-4"));
 
-        let choices = build_ws_choices(&live, Some(&editing));
+        let choices = build_ws_choices(&live, &[], Some(&editing));
 
         // Live workspace + a synthetic entry for the disconnected target.
         assert_eq!(choices.len(), 2);
@@ -1146,7 +1385,7 @@ mod tests {
         let live = vec![ws("1", 0, Some("DP-4"))];
         let editing = rule_on(WorkspaceTarget::ByName("1".into()), Some("DP-4"));
 
-        let choices = build_ws_choices(&live, Some(&editing));
+        let choices = build_ws_choices(&live, &[], Some(&editing));
 
         assert_eq!(choices.len(), 1);
         assert!(!choices[0].label.contains("not connected"));
@@ -1160,7 +1399,7 @@ mod tests {
         let live = vec![ws("1", 0, Some("eDP-1")), ws("2", 1, Some("eDP-1"))];
         let editing = rule_on(WorkspaceTarget::ByName("1".into()), Some("DP-4"));
 
-        let choices = build_ws_choices(&live, Some(&editing));
+        let choices = build_ws_choices(&live, &[], Some(&editing));
 
         assert_eq!(choices.len(), 3);
         assert_eq!(resolve(&choices, &editing), Some(2));
@@ -1169,7 +1408,7 @@ mod tests {
     #[test]
     fn no_editing_yields_only_live_workspaces() {
         let live = vec![ws("1", 0, Some("DP-4"))];
-        let choices = build_ws_choices(&live, None);
+        let choices = build_ws_choices(&live, &[], None);
         assert_eq!(choices.len(), 1);
     }
 

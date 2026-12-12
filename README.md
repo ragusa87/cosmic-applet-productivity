@@ -581,6 +581,25 @@ It lets you:
   on `eDP-1`" sends Slack to the external screen when it's plugged in and
   falls back to the laptop panel when it isn't. Only an *exact* duplicate
   (same window **and** same workspace + monitor) is rejected.
+- **Match monitor by** — a connector name like `DP-1` belongs to the port,
+  so a rule written for it stops matching when the same monitor is plugged
+  into another port. Instead of *This connector*, a rule can pick its
+  monitor by property: *any portrait monitor* (rotated 90°/270°), *any
+  landscape monitor*, *the built-in screen* (`eDP-*` / `LVDS-*` / `DSI-*`),
+  *any external monitor*, or *this make and model* (read from the monitor
+  of the workspace you pick). If several connected monitors fit, the one
+  with the lowest connector name wins. If none fits, the rule is skipped
+  and the next matching rule is tried. For example, to put VS Code on a
+  rotated external screen when one is connected and on the laptop
+  otherwise:
+
+  | Order | App ID | Workspace | Match monitor by |
+  |---|---|---|---|
+  | 1 | `code` | 1 | Any portrait monitor |
+  | 2 | `code` | 2 | The built-in screen |
+
+  `--debug` prints each connected output's make, model, orientation and
+  whether it counts as built-in, so you can see what a rule will match.
 - **Duplicate** clones a rule (disabled) and opens it in the editor. Because
   the uniqueness check forbids an exact-duplicate `(app_id, title_filter)`,
   you must differentiate the copy before saving it.

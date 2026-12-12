@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::wayland::OutputSnapshot;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Rule {
     pub id: Uuid,
@@ -26,6 +28,10 @@ pub struct Rule {
     /// shares the IDE's `app_id` but has no title and shouldn't be moved).
     #[serde(default = "default_skip_empty_title")]
     pub skip_empty_title: bool,
+    /// Pick the monitor by a property instead of by connector. When set, it
+    /// takes precedence over `target_output` (which is then left `None`).
+    #[serde(default)]
+    pub output_selector: Option<OutputSelector>,
 }
 
 fn default_skip_empty_title() -> bool {
@@ -63,6 +69,7 @@ impl Rule {
             target_output: None,
             switch_to_workspace: false,
             skip_empty_title: true,
+            output_selector: None,
         }
     }
 
@@ -103,6 +110,44 @@ impl Rule {
         self.matches_same_windows(other)
             && self.target == other.target
             && self.target_output == other.target_output
+            && self.output_selector == other.output_selector
+    }
+}
+
+/// Picks a monitor by what it is rather than which port it's plugged into.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OutputSelector {
+    /// Rotated by 90° or 270°.
+    Portrait,
+    Landscape,
+    /// The laptop's own panel (`eDP-*` / `LVDS-*` / `DSI-*`).
+    Builtin,
+    External,
+    MakeModel {
+        make: String,
+        model: String,
+    },
+}
+
+impl OutputSelector {
+    pub fn matches(&self, output: &OutputSnapshot) -> bool {
+        match self {
+            Self::Portrait => output.portrait,
+            Self::Landscape => !output.portrait,
+            Self::Builtin => output.builtin,
+            Self::External => !output.builtin,
+            Self::MakeModel { make, model } => output.make == *make && output.model == *model,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Portrait => "portrait monitor".to_owned(),
+            Self::Landscape => "landscape monitor".to_owned(),
+            Self::Builtin => "built-in screen".to_owned(),
+            Self::External => "external monitor".to_owned(),
+            Self::MakeModel { make, model } => format!("{make} {model}"),
+        }
     }
 }
 
@@ -136,7 +181,49 @@ mod tests {
             target_output: None,
             switch_to_workspace: false,
             skip_empty_title: true,
+            output_selector: None,
         }
+    }
+
+    fn output(name: &str, portrait: bool) -> OutputSnapshot {
+        OutputSnapshot {
+            name: name.into(),
+            make: "Acme".into(),
+            model: "27X".into(),
+            description: None,
+            portrait,
+            builtin: crate::wayland::is_builtin_connector(name),
+        }
+    }
+
+    #[test]
+    fn selector_matches_properties() {
+        let laptop = output("eDP-1", false);
+        let rotated = output("DP-1", true);
+        assert!(OutputSelector::Portrait.matches(&rotated));
+        assert!(!OutputSelector::Portrait.matches(&laptop));
+        assert!(OutputSelector::Landscape.matches(&laptop));
+        assert!(OutputSelector::Builtin.matches(&laptop));
+        assert!(!OutputSelector::Builtin.matches(&rotated));
+        assert!(OutputSelector::External.matches(&rotated));
+        let mm = OutputSelector::MakeModel {
+            make: "Acme".into(),
+            model: "27X".into(),
+        };
+        assert!(mm.matches(&rotated));
+        let other = OutputSelector::MakeModel {
+            make: "Acme".into(),
+            model: "24Y".into(),
+        };
+        assert!(!other.matches(&rotated));
+    }
+
+    #[test]
+    fn duplicate_considers_selector() {
+        let a = make_rule("code", None, true);
+        let mut b = a.clone();
+        b.output_selector = Some(OutputSelector::Portrait);
+        assert!(!a.is_duplicate_of(&b));
     }
 
     #[test]

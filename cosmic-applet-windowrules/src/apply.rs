@@ -1,5 +1,9 @@
+use crate::decide::Resolved;
 use crate::models::{Rule, WorkspaceTarget};
-use crate::wayland::{ToplevelRef, ToplevelSnapshot, WlCommand, WlSender, WorkspaceRef};
+use crate::wayland::{
+    OutputSnapshot, ToplevelRef, ToplevelSnapshot, WlCommand, WlSender, WorkspaceRef,
+    WorkspaceSnapshot,
+};
 
 /// Move every toplevel matched by `rule` to the rule's target workspace.
 ///
@@ -8,18 +12,31 @@ use crate::wayland::{ToplevelRef, ToplevelSnapshot, WlCommand, WlSender, Workspa
 /// applying many rules at once (e.g. the "Apply all rules" menu item) pass
 /// `false` to avoid yanking the user across workspaces.
 ///
-/// Returns the number of toplevels that were dispatched a move command.
+/// Returns the number of toplevels that were dispatched a move command, or
+/// `None` when the rule picks its monitor by selector and none is connected.
 pub fn apply_rule(
     rule: &Rule,
     toplevels: &[ToplevelSnapshot],
+    workspaces: &[WorkspaceSnapshot],
+    outputs: &[OutputSnapshot],
     sender: &WlSender,
     allow_switch: bool,
-) -> usize {
+) -> Option<usize> {
     let target_ref = match &rule.target {
         WorkspaceTarget::ByName(n) => WorkspaceRef::Name(n.clone()),
         WorkspaceTarget::ByIndex(i) => WorkspaceRef::Index(*i),
     };
-    let output = rule.target_output.clone();
+    // Connector rules keep their legacy best-effort behaviour (the wayland
+    // thread no-ops if the monitor is absent); a selector must resolve.
+    let output = if rule.output_selector.is_some() {
+        match crate::decide::resolve_output(rule, workspaces, outputs) {
+            Resolved::On(out) => Some(out.to_owned()),
+            Resolved::Any => None,
+            Resolved::Missing => return None,
+        }
+    } else {
+        rule.target_output.clone()
+    };
 
     let mut count = 0usize;
     for snap in toplevels {
@@ -41,5 +58,5 @@ pub fn apply_rule(
         });
     }
 
-    count
+    Some(count)
 }

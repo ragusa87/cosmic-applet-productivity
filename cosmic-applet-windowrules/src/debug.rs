@@ -5,9 +5,8 @@ use cosmic::iced::futures::StreamExt;
 use crate::cap::{CapOptions, CapPlanner};
 use crate::cap_exceptions::{ExceptionMatcher, cap_exempt};
 use crate::config::Config;
-use crate::decide::{matching_rules, output_available, select_rule};
-use crate::models::Rule;
-use crate::wayland::{ToplevelSnapshot, WlEvent, WorkspaceSnapshot, run as wl_run};
+use crate::decide::{Resolved, Selected, matching_rules, resolve_output, select_rule};
+use crate::wayland::{OutputSnapshot, ToplevelSnapshot, WlEvent, WorkspaceSnapshot, run as wl_run};
 
 /// CLI debug mode: stream every wayland subscription event to stdout AND replay
 /// the exact decisions the running applet would make (a dry run — nothing is
@@ -44,6 +43,7 @@ pub fn run() {
         // Latest workspace snapshot, kept so the dry-run rule selection honours
         // the same "is the target monitor connected?" logic as the applet.
         let mut workspaces: Vec<WorkspaceSnapshot> = Vec::new();
+        let mut outputs: Vec<OutputSnapshot> = Vec::new();
 
         // Dry-run capping state, mirroring `AppModel`: the matcher decides which
         // windows are exempt, the planner computes the convergence moves. We
@@ -64,12 +64,25 @@ pub fn run() {
                     caps: _,
                     workspaces: ws,
                     toplevels,
+                    outputs: outs,
                 } => {
                     println!(
-                        "[snapshot] {} workspace(s), {} toplevel(s)",
+                        "[snapshot] {} output(s), {} workspace(s), {} toplevel(s)",
+                        outs.len(),
                         ws.len(),
                         toplevels.len()
                     );
+                    outs.iter()
+                        .map(|o| {
+                            let orient = if o.portrait { "portrait" } else { "landscape" };
+                            let kind = if o.builtin { "built-in" } else { "external" };
+                            format!(
+                                "  output    name={:?} make={:?} model={:?} description={:?} \
+                                 {orient} {kind}",
+                                o.name, o.make, o.model, o.description
+                            )
+                        })
+                        .for_each(|line| println!("{line}"));
                     for w in &ws {
                         let pin = if w.is_pinned { " [pinned]" } else { "" };
                         let act = if w.is_active { " [active]" } else { "" };
@@ -94,6 +107,7 @@ pub fn run() {
                     }
                     // Refresh before evaluating any subsequent NewToplevel.
                     workspaces = ws;
+                    outputs = outs;
                     explain_cap(
                         &config,
                         &cap_matcher,
@@ -107,7 +121,7 @@ pub fn run() {
                         "[new toplevel] app_id={:?} title={:?} id={:?}",
                         t.app_id, t.title, t.identifier
                     );
-                    explain_decision(&config, &workspaces, &t);
+                    explain_decision(&config, &workspaces, &outputs, &t);
                     // Queue it for placement, same as the applet, so the next
                     // snapshot's cap step accounts for it.
                     cap_planner.note_new(&t.identifier);
@@ -123,12 +137,13 @@ fn print_rules(config: &Config) {
         let status = if r.enabled { "enabled" } else { "disabled" };
         println!(
             "  [{status}] label={:?} app_id={:?} title_contains={:?} \
-             → target={} output={:?} switch_to_workspace={} skip_empty_title={}",
+             → target={} output={:?} selector={:?} switch_to_workspace={} skip_empty_title={}",
             r.label,
             r.app_id,
             r.title_contains,
             r.target.display(),
             r.target_output,
+            r.output_selector,
             r.switch_to_workspace,
             r.skip_empty_title,
         );
@@ -224,7 +239,12 @@ fn explain_cap(
 /// Log the rule decision for a freshly created window: every rule that matches,
 /// the one that would win, and what it would do to the window. Mirrors
 /// `AppModel::handle_new_toplevel` without dispatching anything.
-fn explain_decision(config: &Config, workspaces: &[WorkspaceSnapshot], t: &ToplevelSnapshot) {
+fn explain_decision(
+    config: &Config,
+    workspaces: &[WorkspaceSnapshot],
+    outputs: &[OutputSnapshot],
+    t: &ToplevelSnapshot,
+) {
     let competitors = matching_rules(&config.rules, &t.app_id, &t.title);
     if competitors.is_empty() {
         // Explain *why* nothing matched — the two silent filters bite here.
@@ -249,29 +269,30 @@ fn explain_decision(config: &Config, workspaces: &[WorkspaceSnapshot], t: &Tople
 
     println!("    → {} rule(s) match this window:", competitors.len());
     for r in &competitors {
-        let ok = output_available(r, workspaces);
-        let avail = if ok {
-            "target monitor connected"
-        } else {
-            "target monitor NOT connected"
+        let avail = match (resolve_output(r, workspaces, outputs), &r.output_selector) {
+            (Resolved::On(out), Some(sel)) => format!("{} connected as {out}", sel.describe()),
+            (Resolved::On(_) | Resolved::Any, _) => "target monitor connected".to_owned(),
+            (Resolved::Missing, Some(sel)) => {
+                format!("no {} connected — rule skipped", sel.describe())
+            }
+            (Resolved::Missing, None) => "target monitor NOT connected".to_owned(),
         };
         println!("        - {:?} → {} ({avail})", r.label, r.target.display());
     }
 
-    let Some(selected) = select_rule(&config.rules, workspaces, &t.app_id, &t.title) else {
+    let Some(selected) = select_rule(&config.rules, workspaces, outputs, &t.app_id, &t.title)
+    else {
+        println!("    → no rule applies: no matching rule's monitor is connected.");
         return;
     };
     describe_action(selected);
 }
 
-fn describe_action(rule: &Rule) {
+fn describe_action(Selected { rule, output }: Selected<'_>) {
     println!(
         "    → WOULD MOVE to workspace {}{}",
         rule.target.display(),
-        rule.target_output
-            .as_deref()
-            .map(|o| format!(" on output {o:?}"))
-            .unwrap_or_default(),
+        output.map_or_default(|o| format!(" on output {o:?}")),
     );
     if rule.switch_to_workspace {
         println!(

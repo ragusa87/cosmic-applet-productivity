@@ -7,10 +7,10 @@ use cosmic::widget::{Column, button, text};
 
 use crate::cap_exceptions::{ExceptionMatcher, cap_exempt};
 use crate::config::{APP_ID, Config};
-use crate::models::Rule;
+use crate::decide::Selected;
 use crate::wayland::{
-    ManagerCaps, ToplevelSnapshot, WlCommand, WlEvent, WlSender, WorkspaceRef, WorkspaceSnapshot,
-    run as wl_run,
+    ManagerCaps, OutputSnapshot, ToplevelSnapshot, WlCommand, WlEvent, WlSender, WorkspaceRef,
+    WorkspaceSnapshot, run as wl_run,
 };
 
 const ICON_SVG: &[u8] =
@@ -21,6 +21,7 @@ pub struct AppModel {
     config: Config,
     workspaces: Vec<WorkspaceSnapshot>,
     toplevels: Vec<ToplevelSnapshot>,
+    outputs: Vec<OutputSnapshot>,
     caps: ManagerCaps,
     sender: Option<WlSender>,
     menu_popup: Option<Id>,
@@ -65,6 +66,7 @@ impl cosmic::Application for AppModel {
                 config,
                 workspaces: Vec::new(),
                 toplevels: Vec::new(),
+                outputs: Vec::new(),
                 caps: ManagerCaps::empty(),
                 sender: None,
                 menu_popup: None,
@@ -201,10 +203,12 @@ impl AppModel {
                 caps,
                 workspaces,
                 toplevels,
+                outputs,
             } => {
                 self.caps = caps;
                 self.workspaces = workspaces;
                 self.toplevels = toplevels;
+                self.outputs = outputs;
                 tracing::debug!(
                     workspaces = self.workspaces.len(),
                     toplevels = self.toplevels.len(),
@@ -257,13 +261,14 @@ impl AppModel {
             "applet: new toplevel"
         );
 
-        let Some(rule) = self.select_rule(snap) else {
+        let Some(Selected { rule, output }) = self.select_rule(snap) else {
             return;
         };
         tracing::info!(
             app_id = %snap.app_id,
             rule_label = %rule.label,
             target = %rule.target.display(),
+            output,
             "applet: rule matched"
         );
         let Some(sender) = self.sender.as_ref() else {
@@ -280,7 +285,7 @@ impl AppModel {
             crate::models::WorkspaceTarget::ByName(n) => WorkspaceRef::Name(n.clone()),
             crate::models::WorkspaceTarget::ByIndex(i) => WorkspaceRef::Index(*i),
         };
-        let output = rule.target_output.clone();
+        let output = output.map(str::to_owned);
 
         sender.send(WlCommand::MoveToplevelToWorkspace {
             toplevel: crate::wayland::ToplevelRef(snap.identifier.clone()),
@@ -347,10 +352,11 @@ impl AppModel {
     /// Pick the rule to apply to `snap`. Thin wrapper over the shared,
     /// unit-tested [`crate::decide::select_rule`] so the applet and the
     /// `--debug` explainer make identical decisions.
-    fn select_rule(&self, snap: &ToplevelSnapshot) -> Option<&Rule> {
+    fn select_rule(&self, snap: &ToplevelSnapshot) -> Option<Selected<'_>> {
         crate::decide::select_rule(
             &self.config.rules,
             &self.workspaces,
+            &self.outputs,
             &snap.app_id,
             &snap.title,
         )
@@ -393,7 +399,7 @@ impl AppModel {
         // here (we never activate) to avoid yanking the user across workspaces.
         let mut total = 0usize;
         for snap in &self.toplevels {
-            let Some(rule) = self.select_rule(snap) else {
+            let Some(Selected { rule, output }) = self.select_rule(snap) else {
                 continue;
             };
             let target = match &rule.target {
@@ -403,7 +409,7 @@ impl AppModel {
             sender.send(WlCommand::MoveToplevelToWorkspace {
                 toplevel: crate::wayland::ToplevelRef(snap.identifier.clone()),
                 workspace: target,
-                output: rule.target_output.clone(),
+                output: output.map(str::to_owned),
             });
             total += 1;
         }
