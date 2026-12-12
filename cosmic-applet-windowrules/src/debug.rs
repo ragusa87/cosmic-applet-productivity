@@ -5,7 +5,10 @@ use cosmic::iced::futures::StreamExt;
 use crate::cap::{CapOptions, CapPlanner};
 use crate::cap_exceptions::{ExceptionMatcher, cap_exempt};
 use crate::config::Config;
-use crate::decide::{Resolved, Selected, matching_rules, resolve_output, select_rule};
+use crate::decide::{
+    MonitorWatch, RESHUFFLE_SETTLE, Reshuffle, Resolved, Selected, connected_outputs,
+    matching_rules, reshuffle_moves, resolve_output, select_rule,
+};
 use crate::wayland::{OutputSnapshot, ToplevelSnapshot, WlEvent, WorkspaceSnapshot, run as wl_run};
 
 /// CLI debug mode: stream every wayland subscription event to stdout AND replay
@@ -52,10 +55,26 @@ pub fn run() {
         let cap_matcher = ExceptionMatcher::new(&config.cap_exceptions);
         let mut cap_planner = CapPlanner::default();
 
+        // Same settle-then-reshuffle the applet does on monitor hotplug.
+        let mut monitors = MonitorWatch::default();
+        let mut toplevels: Vec<ToplevelSnapshot> = Vec::new();
+        let mut reshuffle_at: Option<tokio::time::Instant> = None;
+
         let stream = wl_run();
         tokio::pin!(stream);
         println!("listening to wayland subscription — Ctrl-C to quit");
-        while let Some(ev) = stream.next().await {
+        loop {
+            let ev = tokio::select! {
+                ev = stream.next() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+                () = sleep_until(reshuffle_at), if reshuffle_at.is_some() => {
+                    reshuffle_at = None;
+                    explain_reshuffle(&config, &workspaces, &outputs, &toplevels);
+                    continue;
+                }
+            };
             match ev {
                 WlEvent::Ready { caps, .. } => {
                     println!("[ready] caps = {caps:?}");
@@ -63,51 +82,14 @@ pub fn run() {
                 WlEvent::Snapshot {
                     caps: _,
                     workspaces: ws,
-                    toplevels,
+                    toplevels: tls,
                     outputs: outs,
                 } => {
-                    println!(
-                        "[snapshot] {} output(s), {} workspace(s), {} toplevel(s)",
-                        outs.len(),
-                        ws.len(),
-                        toplevels.len()
-                    );
-                    outs.iter()
-                        .map(|o| {
-                            let orient = if o.portrait { "portrait" } else { "landscape" };
-                            let kind = if o.builtin { "built-in" } else { "external" };
-                            format!(
-                                "  output    name={:?} make={:?} model={:?} description={:?} \
-                                 {orient} {kind}",
-                                o.name, o.make, o.model, o.description
-                            )
-                        })
-                        .for_each(|line| println!("{line}"));
-                    for w in &ws {
-                        let pin = if w.is_pinned { " [pinned]" } else { "" };
-                        let act = if w.is_active { " [active]" } else { "" };
-                        println!(
-                            "  workspace name={:?} index={} output={:?}{}{}",
-                            w.name, w.index, w.output_name, pin, act
-                        );
-                    }
-                    for t in &toplevels {
-                        let on: Vec<String> = t
-                            .workspaces
-                            .iter()
-                            .map(|w| format!("{:?}#{}", w.output_name, w.index))
-                            .collect();
-                        println!(
-                            "  toplevel  app_id={:?} title={:?} id={:?} on=[{}]",
-                            t.app_id,
-                            t.title,
-                            t.identifier,
-                            on.join(", ")
-                        );
-                    }
+                    print_snapshot(&ws, &tls, &outs);
                     // Refresh before evaluating any subsequent NewToplevel.
                     workspaces = ws;
                     outputs = outs;
+                    toplevels = tls;
                     explain_cap(
                         &config,
                         &cap_matcher,
@@ -115,6 +97,14 @@ pub fn run() {
                         &workspaces,
                         &toplevels,
                     );
+                    if monitors.observe(&workspaces) {
+                        println!(
+                            "[monitors changed] connected = {:?}; reshuffle in {} ms",
+                            connected_outputs(&workspaces),
+                            RESHUFFLE_SETTLE.as_millis()
+                        );
+                        reshuffle_at = Some(tokio::time::Instant::now() + RESHUFFLE_SETTLE);
+                    }
                 }
                 WlEvent::NewToplevel(t) => {
                     println!(
@@ -301,6 +291,88 @@ fn describe_action(Selected { rule, output }: Selected<'_>) {
              move the window silently.",
             rule.target.display(),
             rule.label,
+        );
+    }
+}
+
+async fn sleep_until(deadline: Option<tokio::time::Instant>) {
+    if let Some(at) = deadline {
+        tokio::time::sleep_until(at).await;
+    }
+}
+
+fn explain_reshuffle(
+    config: &Config,
+    workspaces: &[WorkspaceSnapshot],
+    outputs: &[OutputSnapshot],
+    toplevels: &[ToplevelSnapshot],
+) {
+    if config.cap_enabled {
+        println!("[reshuffle] skipped: cap mode overrides rules");
+        return;
+    }
+    let moves = reshuffle_moves(&config.rules, workspaces, outputs, toplevels);
+    if moves.is_empty() {
+        println!("[reshuffle] every rule-governed window is already in place");
+        return;
+    }
+    println!("[reshuffle] {} window(s) would move:", moves.len());
+    for Reshuffle {
+        toplevel,
+        rule,
+        output,
+        ..
+    } in moves
+    {
+        println!(
+            "    {:?} ({:?}) → workspace {}{} via rule {:?}",
+            toplevel.app_id,
+            toplevel.title,
+            rule.target.display(),
+            output.map_or_default(|o| format!(" on output {o:?}")),
+            rule.label
+        );
+    }
+}
+
+fn print_snapshot(ws: &[WorkspaceSnapshot], tls: &[ToplevelSnapshot], outs: &[OutputSnapshot]) {
+    println!(
+        "[snapshot] {} output(s), {} workspace(s), {} toplevel(s)",
+        outs.len(),
+        ws.len(),
+        tls.len()
+    );
+    outs.iter()
+        .map(|o| {
+            let orient = if o.portrait { "portrait" } else { "landscape" };
+            let kind = if o.builtin { "built-in" } else { "external" };
+            format!(
+                "  output    name={:?} make={:?} model={:?} description={:?} \
+                 {orient} {kind}",
+                o.name, o.make, o.model, o.description
+            )
+        })
+        .for_each(|line| println!("{line}"));
+    for w in ws {
+        let pin = if w.is_pinned { " [pinned]" } else { "" };
+        let act = if w.is_active { " [active]" } else { "" };
+        println!(
+            "  workspace name={:?} index={} output={:?}{}{}",
+            w.name, w.index, w.output_name, pin, act
+        );
+    }
+    for t in tls {
+        let on: Vec<String> = t
+            .workspaces
+            .iter()
+            .map(|w| format!("{:?}#{}", w.output_name, w.index))
+            .collect();
+        println!(
+            "  toplevel  app_id={:?} title={:?} id={:?} on=[{}]",
+            t.app_id,
+            t.title,
+            t.identifier,
+            on.join(", ")
         );
     }
 }

@@ -14,7 +14,7 @@ A bundle of COSMIC desktop panel applets:
 | [Taxi tracker](#taxi-tracker-applet) | `cosmic-applet-taxi` | Multi-timer time tracking with daily auto-export to [`taxi`](https://github.com/sephii/taxi) (e.g. Liip's Zebra). |![taxi-preview.png](cosmic-applet-taxi/taxi-preview.png)|
 | [Slack Unread](#slack-applet) | `cosmic-applet-slack` | Badge mirroring Slack's tray-icon ToolTip — pulled over DBus, no Slack API, no token. |![slack-preview.png](cosmic-applet-slack/slack-preview.png)|
 | [AI Quota Bar](#quotabar-applet) | `cosmic-applet-quotabar` | OpenAI + Anthropic API token usage (5h / weekly) read from local OAuth sessions. Port of the Swift [`QuotaBar`](https://github.com/Jonathanm10/QuotaBar) project, MIT-licensed. |![quotabar-preview.png](cosmic-applet-quotabar/quotabar-preview.png)|
-| [Window Rules](#window-rules-applet) | `cosmic-applet-windowrules` | Assigns windows to a chosen workspace by `app_id` on first appearance — COSMIC counterpart of KDE's KWin Window Rules. |![windowrules-preview.png](cosmic-applet-windowrules/windowrules-preview.png)|
+| [Window Rules](#window-rules-applet) | `cosmic-applet-windowrules` | Assigns windows to a chosen workspace by `app_id` on first appearance, and re-places them when monitors change — COSMIC counterpart of KDE's KWin Window Rules. |![windowrules-preview.png](cosmic-applet-windowrules/windowrules-preview.png)|
 
 Jump to a per-applet section below for what each one shows, how to
 configure it, and the troubleshooting knobs. Contributors / AI agents:
@@ -595,11 +595,22 @@ It lets you:
 
   | Order | App ID | Workspace | Match monitor by |
   |---|---|---|---|
-  | 1 | `code` | 1 | Any portrait monitor |
-  | 2 | `code` | 2 | The built-in screen |
+  | 1 | `com.microsoft.VSCode` | 1 | Any portrait monitor |
+  | 2 | `com.microsoft.VSCode` | 2 | The built-in screen |
 
   `--debug` prints each connected output's make, model, orientation and
   whether it counts as built-in, so you can see what a rule will match.
+- **Re-placed on monitor changes** — when a monitor is plugged in or
+  removed, COSMIC moves workspaces between screens on its own. About 1.5 s
+  after the last change, the applet re-runs the rules against every open
+  window and moves the ones whose best rule now points somewhere else. In
+  the example above, unplugging the portrait screen sends an open VS Code
+  window to workspace 2 on the laptop, and plugging it back in returns it
+  to workspace 1 on the portrait screen. Windows already in place, and
+  windows no rule matches, are left alone; the destination is never
+  switched to. A rule tied to a connector that isn't present is skipped
+  rather than tried. `--debug` prints the moves it would make after each
+  change.
 - **Duplicate** clones a rule (disabled) and opens it in the editor. Because
   the uniqueness check forbids an exact-duplicate `(app_id, title_filter)`,
   you must differentiate the copy before saving it.

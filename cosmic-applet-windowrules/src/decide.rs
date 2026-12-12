@@ -7,8 +7,11 @@
 //! decision the applet makes, so the logged "would move / would switch"
 //! explanation matches what really happens in the panel.
 
-use crate::models::Rule;
-use crate::wayland::{OutputSnapshot, WorkspaceSnapshot};
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use crate::models::{Rule, WorkspaceTarget};
+use crate::wayland::{OutputSnapshot, ToplevelSnapshot, WorkspaceRef, WorkspaceSnapshot};
 
 /// A rule chosen for a window, with the connector its move should target.
 #[derive(Debug, Clone, Copy)]
@@ -105,6 +108,116 @@ pub fn select_rule<'a>(
                     output: r.target_output.as_deref(),
                 })
         })
+}
+
+/// How long to wait after the last monitor change before re-placing windows.
+/// cosmic-comp migrates an unplugged monitor's workspaces (and assigns a new
+/// one's) over several events; acting on the first one would resolve rules
+/// against a half-updated layout.
+pub const RESHUFFLE_SETTLE: Duration = Duration::from_millis(1500);
+
+/// Monitors that currently expose a workspace: what rules treat as connected.
+pub fn connected_outputs(workspaces: &[WorkspaceSnapshot]) -> BTreeSet<String> {
+    workspaces
+        .iter()
+        .filter_map(|w| w.output_name.clone())
+        .collect()
+}
+
+/// Tracks the connected-monitor set across snapshots to spot plug/unplug.
+#[derive(Debug, Default)]
+pub struct MonitorWatch {
+    /// `None` until the first non-empty set: at startup workspaces arrive
+    /// before their output assignment, and that initial fill isn't a change.
+    connected: Option<BTreeSet<String>>,
+}
+
+impl MonitorWatch {
+    /// Record the latest snapshot; true when the connected set changed.
+    pub fn observe(&mut self, workspaces: &[WorkspaceSnapshot]) -> bool {
+        let now = connected_outputs(workspaces);
+        match &self.connected {
+            None if now.is_empty() => false,
+            None => {
+                self.connected = Some(now);
+                false
+            }
+            Some(prev) if *prev == now => false,
+            Some(_) => {
+                self.connected = Some(now);
+                true
+            }
+        }
+    }
+}
+
+/// A window the reshuffle would move.
+#[derive(Debug, Clone)]
+pub struct Reshuffle<'a> {
+    pub toplevel: &'a ToplevelSnapshot,
+    pub rule: &'a Rule,
+    pub target: WorkspaceRef,
+    pub output: Option<&'a str>,
+}
+
+pub fn target_ref(target: &WorkspaceTarget) -> WorkspaceRef {
+    match target {
+        WorkspaceTarget::ByName(n) => WorkspaceRef::Name(n.clone()),
+        WorkspaceTarget::ByIndex(i) => WorkspaceRef::Index(*i),
+    }
+}
+
+/// Re-run rule selection for every open window after a monitor change.
+/// Windows already on their target are left alone so a reshuffle only moves
+/// what the new layout actually displaced. A connector rule whose monitor is
+/// absent is skipped here, unlike for new windows: the best-effort move
+/// would no-op, and the window is better left where cosmic-comp put it.
+pub fn reshuffle_moves<'a>(
+    rules: &'a [Rule],
+    workspaces: &[WorkspaceSnapshot],
+    outputs: &'a [OutputSnapshot],
+    toplevels: &'a [ToplevelSnapshot],
+) -> Vec<Reshuffle<'a>> {
+    let connected = connected_outputs(workspaces);
+    toplevels
+        .iter()
+        .filter_map(|t| {
+            let Selected { rule, output } =
+                select_rule(rules, workspaces, outputs, &t.app_id, &t.title)?;
+            if output.is_some_and(|o| !connected.contains(o)) {
+                return None;
+            }
+            let target = target_ref(&rule.target);
+            if is_on_target(t, &target, output, workspaces) {
+                return None;
+            }
+            Some(Reshuffle {
+                toplevel: t,
+                rule,
+                target,
+                output,
+            })
+        })
+        .collect()
+}
+
+fn is_on_target(
+    toplevel: &ToplevelSnapshot,
+    target: &WorkspaceRef,
+    output: Option<&str>,
+    workspaces: &[WorkspaceSnapshot],
+) -> bool {
+    toplevel.workspaces.iter().any(|tw| {
+        if output.is_some_and(|o| tw.output_name.as_deref() != Some(o)) {
+            return false;
+        }
+        match target {
+            WorkspaceRef::Index(i) => tw.index == *i,
+            WorkspaceRef::Name(n) => workspaces
+                .iter()
+                .any(|w| w.output_name == tw.output_name && w.index == tw.index && w.name == *n),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -255,5 +368,90 @@ mod tests {
         let r = sel_rule("code", OutputSelector::Portrait);
         let outputs = [out("DP-1", true)];
         assert_eq!(resolve_output(&r, &[], &outputs), Resolved::Missing);
+    }
+    fn ws_named(output: &str, name: &str, index: u32) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            name: name.into(),
+            index,
+            output_name: Some(output.into()),
+            is_pinned: false,
+            is_active: false,
+        }
+    }
+
+    fn window(app: &str, output: &str, index: u32) -> ToplevelSnapshot {
+        ToplevelSnapshot {
+            identifier: format!("{app}@{output}#{index}"),
+            app_id: app.into(),
+            title: "x".into(),
+            workspaces: vec![crate::wayland::TlWorkspace {
+                output_name: Some(output.into()),
+                index,
+            }],
+        }
+    }
+
+    #[test]
+    fn monitor_watch_ignores_startup_fill_then_reports_changes() {
+        let mut watch = MonitorWatch::default();
+        let unassigned = WorkspaceSnapshot {
+            output_name: None,
+            ..ws("eDP-1")
+        };
+        assert!(!watch.observe(&[unassigned]));
+        assert!(!watch.observe(&[ws("eDP-1"), ws("DP-1")]));
+        assert!(!watch.observe(&[ws("DP-1"), ws("eDP-1")]));
+        assert!(watch.observe(&[ws("eDP-1")]));
+        assert!(!watch.observe(&[ws("eDP-1")]));
+        assert!(watch.observe(&[ws("eDP-1"), ws("HDMI-A-1")]));
+    }
+
+    #[test]
+    fn reshuffle_follows_monitor_changes() {
+        let mut fallback = sel_rule("code", OutputSelector::Builtin);
+        fallback.target = WorkspaceTarget::ByName("2".into());
+        let rules = vec![sel_rule("code", OutputSelector::Portrait), fallback];
+        let outputs = [out("DP-1", true), out("eDP-1", false)];
+        let laptop = [ws_named("eDP-1", "1", 0), ws_named("eDP-1", "2", 1)];
+        let both = [
+            laptop[0].clone(),
+            laptop[1].clone(),
+            ws_named("DP-1", "1", 0),
+        ];
+
+        // Unplugged: cosmic-comp parked the window on laptop workspace 6.
+        let parked = [window("code", "eDP-1", 5)];
+        let moves = reshuffle_moves(&rules, &laptop, &outputs[1..], &parked);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].target, WorkspaceRef::Name("2".into()));
+        assert_eq!(moves[0].output, Some("eDP-1"));
+
+        // Plugged back in: the portrait rule pulls it to DP-1 workspace 1.
+        let on_laptop = [window("code", "eDP-1", 1)];
+        let moves = reshuffle_moves(&rules, &both, &outputs, &on_laptop);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].target, WorkspaceRef::Name("1".into()));
+        assert_eq!(moves[0].output, Some("DP-1"));
+    }
+
+    #[test]
+    fn reshuffle_leaves_windows_already_on_target() {
+        let rules = vec![sel_rule("code", OutputSelector::Portrait)];
+        let outputs = [out("DP-1", true), out("eDP-1", false)];
+        let wss = [ws_named("DP-1", "1", 0), ws_named("eDP-1", "1", 0)];
+        let placed = [window("code", "DP-1", 0)];
+        assert!(reshuffle_moves(&rules, &wss, &outputs, &placed).is_empty());
+
+        // Same workspace name, wrong monitor: still moved.
+        let wrong = [window("code", "eDP-1", 0)];
+        assert_eq!(reshuffle_moves(&rules, &wss, &outputs, &wrong).len(), 1);
+    }
+
+    #[test]
+    fn reshuffle_skips_unmatched_and_absent_connectors() {
+        let rules = vec![rule("code", Some("DP-4"))];
+        let wss = [ws_named("eDP-1", "1", 0)];
+        let windows = [window("code", "eDP-1", 3), window("kitty", "eDP-1", 3)];
+        assert!(reshuffle_moves(&rules, &wss, &[], &windows).is_empty());
     }
 }
