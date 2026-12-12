@@ -124,30 +124,43 @@ pub fn connected_outputs(workspaces: &[WorkspaceSnapshot]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Tracks the connected-monitor set across snapshots to spot plug/unplug.
+/// Issued per monitor change; redeemed once the settle delay has passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleTicket(u64);
+
+/// Tracks the connected-monitor set across snapshots to spot plug/unplug, and
+/// debounces the reshuffle: a hotplug arrives as several snapshots, so only
+/// the ticket from the most recent change may trigger it.
 #[derive(Debug, Default)]
 pub struct MonitorWatch {
     /// `None` until the first non-empty set: at startup workspaces arrive
     /// before their output assignment, and that initial fill isn't a change.
     connected: Option<BTreeSet<String>>,
+    latest: u64,
 }
 
 impl MonitorWatch {
-    /// Record the latest snapshot; true when the connected set changed.
-    pub fn observe(&mut self, workspaces: &[WorkspaceSnapshot]) -> bool {
+    /// Record the latest snapshot; a ticket when the connected set changed.
+    pub fn observe(&mut self, workspaces: &[WorkspaceSnapshot]) -> Option<SettleTicket> {
         let now = connected_outputs(workspaces);
         match &self.connected {
-            None if now.is_empty() => false,
+            None if now.is_empty() => None,
             None => {
                 self.connected = Some(now);
-                false
+                None
             }
-            Some(prev) if *prev == now => false,
+            Some(prev) if *prev == now => None,
             Some(_) => {
                 self.connected = Some(now);
-                true
+                self.latest += 1;
+                Some(SettleTicket(self.latest))
             }
         }
+    }
+
+    /// Whether no monitor change has happened since `ticket` was issued.
+    pub fn is_settled(&self, ticket: SettleTicket) -> bool {
+        ticket.0 == self.latest
     }
 }
 
@@ -398,12 +411,30 @@ mod tests {
             output_name: None,
             ..ws("eDP-1")
         };
-        assert!(!watch.observe(&[unassigned]));
-        assert!(!watch.observe(&[ws("eDP-1"), ws("DP-1")]));
-        assert!(!watch.observe(&[ws("DP-1"), ws("eDP-1")]));
-        assert!(watch.observe(&[ws("eDP-1")]));
-        assert!(!watch.observe(&[ws("eDP-1")]));
-        assert!(watch.observe(&[ws("eDP-1"), ws("HDMI-A-1")]));
+        assert!(watch.observe(&[unassigned]).is_none());
+        assert!(watch.observe(&[ws("eDP-1"), ws("DP-1")]).is_none());
+        assert!(watch.observe(&[ws("DP-1"), ws("eDP-1")]).is_none());
+        assert!(watch.observe(&[ws("eDP-1")]).is_some());
+        assert!(watch.observe(&[ws("eDP-1")]).is_none());
+        assert!(watch.observe(&[ws("eDP-1"), ws("HDMI-A-1")]).is_some());
+    }
+
+    #[test]
+    fn only_the_latest_change_settles() {
+        let mut watch = MonitorWatch::default();
+        watch.observe(&[ws("eDP-1"), ws("DP-1")]);
+
+        // Unplug lands as two snapshots: the monitor goes, then its
+        // workspaces are migrated and a second change is seen.
+        let first = watch.observe(&[ws("eDP-1")]).unwrap();
+        assert!(watch.is_settled(first));
+        let second = watch.observe(&[ws("eDP-1"), ws("DP-1")]).unwrap();
+        assert!(!watch.is_settled(first));
+        assert!(watch.is_settled(second));
+
+        // Unrelated snapshots don't invalidate a pending ticket.
+        watch.observe(&[ws("DP-1"), ws("eDP-1")]);
+        assert!(watch.is_settled(second));
     }
 
     #[test]

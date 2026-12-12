@@ -97,7 +97,7 @@ pub fn run() {
                         &workspaces,
                         &toplevels,
                     );
-                    if monitors.observe(&workspaces) {
+                    if monitors.observe(&workspaces).is_some() {
                         println!(
                             "[monitors changed] connected = {:?}; reshuffle in {} ms",
                             connected_outputs(&workspaces),

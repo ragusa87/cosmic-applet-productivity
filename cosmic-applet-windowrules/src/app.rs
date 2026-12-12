@@ -7,7 +7,7 @@ use cosmic::widget::{Column, button, text};
 
 use crate::cap_exceptions::{ExceptionMatcher, cap_exempt};
 use crate::config::{APP_ID, Config};
-use crate::decide::{MonitorWatch, RESHUFFLE_SETTLE, Reshuffle, Selected};
+use crate::decide::{MonitorWatch, RESHUFFLE_SETTLE, Reshuffle, Selected, SettleTicket};
 use crate::wayland::{
     ManagerCaps, OutputSnapshot, ToplevelSnapshot, WlCommand, WlEvent, WlSender, WorkspaceRef,
     WorkspaceSnapshot, run as wl_run,
@@ -29,8 +29,6 @@ pub struct AppModel {
     /// Compiled from `config.cap_exceptions`; rebuilt on config updates.
     cap_exceptions: ExceptionMatcher,
     monitors: MonitorWatch,
-    /// Bumped on every monitor change; only the latest settle timer acts.
-    reshuffle_gen: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -43,7 +41,7 @@ pub enum Message {
     PopupClosed(Id),
     OverviewResult(Result<(), String>),
     UpdateConfig(Config),
-    MonitorsSettled(u64),
+    MonitorsSettled(SettleTicket),
     NoOp,
 }
 
@@ -77,7 +75,6 @@ impl cosmic::Application for AppModel {
                 cap: crate::cap::CapPlanner::default(),
                 cap_exceptions,
                 monitors: MonitorWatch::default(),
-                reshuffle_gen: 0,
             },
             Task::none(),
         )
@@ -153,10 +150,10 @@ impl cosmic::Application for AppModel {
                 return Task::batch([close, spawn_settings_window()]);
             }
             Message::ApplyAllRules => return self.apply_all_rules(),
-            Message::MonitorsSettled(generation) => {
+            Message::MonitorsSettled(ticket) => {
                 // Cap mode fully overrides rules, and converges on its own
                 // from the next snapshot.
-                if generation == self.reshuffle_gen && !self.config.cap_enabled {
+                if self.monitors.is_settled(ticket) && !self.config.cap_enabled {
                     self.reshuffle();
                 }
             }
@@ -230,13 +227,11 @@ impl AppModel {
                 if self.config.cap_enabled {
                     self.run_cap_step();
                 }
-                if self.monitors.observe(&self.workspaces) {
-                    self.reshuffle_gen += 1;
-                    let generation = self.reshuffle_gen;
+                if let Some(ticket) = self.monitors.observe(&self.workspaces) {
                     tracing::info!("applet: monitors changed; reshuffle scheduled");
                     return cosmic::task::future(async move {
                         tokio::time::sleep(RESHUFFLE_SETTLE).await;
-                        Message::MonitorsSettled(generation)
+                        Message::MonitorsSettled(ticket)
                     });
                 }
             }
