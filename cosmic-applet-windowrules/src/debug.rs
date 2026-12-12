@@ -6,7 +6,7 @@ use crate::cap::{CapOptions, CapPlanner};
 use crate::cap_exceptions::{ExceptionMatcher, cap_exempt};
 use crate::config::Config;
 use crate::decide::{
-    MonitorWatch, RESHUFFLE_SETTLE, Reshuffle, Resolved, Selected, connected_outputs,
+    MonitorWatch, RESHUFFLE_SETTLE, Reshuffle, Resolved, Selected, SettleTicket, connected_outputs,
     matching_rules, reshuffle_moves, resolve_output, select_rule,
 };
 use crate::wayland::{OutputSnapshot, ToplevelSnapshot, WlEvent, WorkspaceSnapshot, run as wl_run};
@@ -58,7 +58,7 @@ pub fn run() {
         // Same settle-then-reshuffle the applet does on monitor hotplug.
         let mut monitors = MonitorWatch::default();
         let mut toplevels: Vec<ToplevelSnapshot> = Vec::new();
-        let mut reshuffle_at: Option<tokio::time::Instant> = None;
+        let mut pending: Option<(SettleTicket, tokio::time::Instant)> = None;
 
         let stream = wl_run();
         tokio::pin!(stream);
@@ -69,9 +69,12 @@ pub fn run() {
                     Some(ev) => ev,
                     None => break,
                 },
-                () = sleep_until(reshuffle_at), if reshuffle_at.is_some() => {
-                    reshuffle_at = None;
-                    explain_reshuffle(&config, &workspaces, &outputs, &toplevels);
+                () = sleep_until(pending.map(|(_, at)| at)), if pending.is_some() => {
+                    if let Some((ticket, _)) = pending.take()
+                        && monitors.is_settled(ticket)
+                    {
+                        explain_reshuffle(&config, &workspaces, &outputs, &toplevels);
+                    }
                     continue;
                 }
             };
@@ -97,13 +100,13 @@ pub fn run() {
                         &workspaces,
                         &toplevels,
                     );
-                    if monitors.observe(&workspaces).is_some() {
+                    if let Some(ticket) = monitors.observe(&workspaces) {
                         println!(
                             "[monitors changed] connected = {:?}; reshuffle in {} ms",
                             connected_outputs(&workspaces),
                             RESHUFFLE_SETTLE.as_millis()
                         );
-                        reshuffle_at = Some(tokio::time::Instant::now() + RESHUFFLE_SETTLE);
+                        pending = Some((ticket, tokio::time::Instant::now() + RESHUFFLE_SETTLE));
                     }
                 }
                 WlEvent::NewToplevel(t) => {
@@ -296,8 +299,11 @@ fn describe_action(Selected { rule, output }: Selected<'_>) {
 }
 
 async fn sleep_until(deadline: Option<tokio::time::Instant>) {
-    if let Some(at) = deadline {
-        tokio::time::sleep_until(at).await;
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        // Never resolve: if this branch were ever polled with no deadline,
+        // returning at once would turn the select! loop into a busy-wait.
+        None => std::future::pending().await,
     }
 }
 
