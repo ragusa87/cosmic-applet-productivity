@@ -554,11 +554,9 @@ It lets you:
 - Optionally filter by a case-insensitive **title substring**
   (e.g. `Private` to send Firefox private windows to a different
   workspace from regular ones).
-- Pick the **target workspace** from a dropdown, which shows every
-  workspace COSMIC currently exposes with its monitor name and a
-  `(pinned)` tag where applicable. Workspaces are output-disambiguated:
-  if you have a `"1"` on `eDP-1` and another `"1"` on `DP-4`, the rule
-  remembers which one you picked.
+- Pick the **monitor**, then the **target workspace** among the ones
+  that monitor exposes (see *Monitor, then workspace* below). Unpinned
+  workspaces are marked `· not pinned`.
 - Toggle **"Switch to the chosen workspace"** if you want the rule to
   also focus the destination after moving the window. Off by default.
 - Each saved rule has **↑ / ↓ / Edit / Duplicate / Disable / Delete**
@@ -581,22 +579,32 @@ It lets you:
   on `eDP-1`" sends Slack to the external screen when it's plugged in and
   falls back to the laptop panel when it isn't. Only an *exact* duplicate
   (same window **and** same workspace + monitor) is rejected.
-- **Match monitor by** — a connector name like `DP-1` belongs to the port,
-  so a rule written for it stops matching when the same monitor is plugged
-  into another port. Instead of *This connector*, a rule can pick its
-  monitor by property: *any portrait monitor* (rotated 90°/270°), *any
-  landscape monitor*, *the built-in screen* (`eDP-*` / `LVDS-*` / `DSI-*`),
-  *any external monitor*, or *this make and model* (read from the monitor
-  of the workspace you pick). If several connected monitors fit, the one
-  with the lowest connector name wins. If none fits, the rule is skipped
-  and the next matching rule is tried. For example, to put VS Code on a
+- **Monitor, then workspace** — the editor asks for the monitor first,
+  then lists only the workspaces that exist on it. The monitor list holds
+  each connected screen and four kinds: *the built-in screen*
+  (`eDP-*` / `LVDS-*` / `DSI-*`), *any external monitor*, *any portrait
+  monitor* (rotated 90°/270°) and *any landscape monitor*, each showing
+  which connectors fit right now. For a specific screen, **Follow this
+  monitor to any port** (on by default) matches it by make and model;
+  turn it off to tie the rule to that port only. If several connected
+  monitors fit a kind, the one with the lowest connector name wins. If
+  none fits, the rule is skipped and the next matching rule is tried.
+  Workspaces are never created for you: picking a workspace the target
+  monitor doesn't have shows a warning. For example, to put VS Code on a
   rotated external screen when one is connected and on the laptop
   otherwise:
 
-  | Order | App ID | Workspace | Match monitor by |
+  | Order | App ID | Monitor | Workspace |
   |---|---|---|---|
-  | 1 | `com.microsoft.VSCode` | 1 | Any portrait monitor |
-  | 2 | `com.microsoft.VSCode` | 2 | The built-in screen |
+  | 1 | `com.microsoft.VSCode` | Any portrait monitor | 1 |
+  | 2 | `com.microsoft.VSCode` | The built-in screen | 2 |
+
+- **Rules list** — rules for the same window are grouped and numbered in
+  fallback order (↑/↓ reorder inside the group). Each row reads like
+  "Workspace 2 on the built-in screen" and shows what it does right now:
+  *Active* (with the connector it resolves to), *Standby* (a rule above
+  wins), *Won't work* (the workspace doesn't exist on that monitor),
+  *Skipped* (no monitor fits) or *Disabled*.
 
   `--debug` prints each connected output's make, model, orientation and
   whether it counts as built-in, so you can see what a rule will match.
@@ -619,8 +627,9 @@ It lets you:
 dynamically (only the ones in active use plus one trailing extra
 exist at any moment). If your rule targets workspace `5` but
 workspace `5` was pruned before the matching window appears, the move
-silently does nothing. The editor includes an in-dialog tip and an
-**Open Workspaces overview** button; in the overview, hover the
+silently does nothing. When the workspace you pick isn't pinned, the
+editor warns and offers an **Open Workspaces overview** button; in the
+overview, hover the
 target's thumbnail and click the pin icon. Pinned workspaces survive
 both dynamic pruning and reboots.
 

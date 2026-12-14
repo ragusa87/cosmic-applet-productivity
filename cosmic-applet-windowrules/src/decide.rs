@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use crate::models::{Rule, WorkspaceTarget};
+use crate::models::{OutputSelector, Rule, WorkspaceTarget};
 use crate::wayland::{OutputSnapshot, ToplevelSnapshot, WorkspaceRef, WorkspaceSnapshot};
 
 /// A rule chosen for a window, with the connector its move should target.
@@ -42,24 +42,50 @@ pub fn resolve_output<'a>(
     workspaces: &[WorkspaceSnapshot],
     outputs: &'a [OutputSnapshot],
 ) -> Resolved<'a> {
-    let has_workspace = |name: &str| {
-        workspaces
-            .iter()
-            .any(|w| w.output_name.as_deref() == Some(name))
-    };
+    let has_workspace = |name: &str| output_has_workspace(name, workspaces);
     if let Some(sel) = &rule.output_selector {
-        return outputs
-            .iter()
-            .filter(|o| sel.matches(o) && has_workspace(&o.name))
-            .map(|o| o.name.as_str())
-            .min()
-            .map_or(Resolved::Missing, Resolved::On);
+        return resolve_selector(sel, workspaces, outputs).map_or(Resolved::Missing, Resolved::On);
     }
     match rule.target_output.as_deref() {
         None => Resolved::Any,
         Some(out) if has_workspace(out) => Resolved::On(out),
         Some(_) => Resolved::Missing,
     }
+}
+
+/// The connector `sel` picks right now: the lowest-named connected monitor it
+/// accepts.
+pub fn resolve_selector<'a>(
+    sel: &OutputSelector,
+    workspaces: &[WorkspaceSnapshot],
+    outputs: &'a [OutputSnapshot],
+) -> Option<&'a str> {
+    outputs
+        .iter()
+        .filter(|o| sel.matches(o) && output_has_workspace(&o.name, workspaces))
+        .map(|o| o.name.as_str())
+        .min()
+}
+
+pub fn output_has_workspace(output: &str, workspaces: &[WorkspaceSnapshot]) -> bool {
+    workspaces
+        .iter()
+        .any(|w| w.output_name.as_deref() == Some(output))
+}
+
+/// Whether `target` exists on `output` (or on any monitor when `None`).
+pub fn workspace_exists(
+    target: &WorkspaceTarget,
+    output: Option<&str>,
+    workspaces: &[WorkspaceSnapshot],
+) -> bool {
+    workspaces.iter().any(|w| {
+        output.is_none_or(|o| w.output_name.as_deref() == Some(o))
+            && match target {
+                WorkspaceTarget::ByName(n) => &w.name == n,
+                WorkspaceTarget::ByIndex(i) => w.index == *i,
+            }
+    })
 }
 
 /// Every enabled rule whose predicate accepts this window, in config order.

@@ -102,8 +102,8 @@ cosmic-applet-productivity/
 └── cosmic-applet-windowrules/         # Window-Rules applet (see below)
     ├── Cargo.toml                     # depends on cosmic-protocols + cosmic-client-toolkit; NO dep on cosmic-google-common
     ├── data/                          # .desktop + workspace-grid icon
-    └── src/                           # main / app / settings / models / config /
-                                       # wayland / debug
+    └── src/                           # main / app / settings / editor / rule_list /
+                                       # models / config / wayland / debug
 ```
 
 ## Two modes, not two binaries
