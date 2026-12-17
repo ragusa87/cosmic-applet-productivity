@@ -284,6 +284,12 @@ impl cosmic::Application for SettingsApp {
             }
             Msg::FormPickMonitor(idx) => {
                 if let Some(c) = self.monitor_choices.get(idx) {
+                    // Following an identical twin would land on whichever
+                    // sorts first, so default to the port the user picked.
+                    if let MonitorPick::Port(port) = &c.pick {
+                        self.form.follow_monitor =
+                            editor::twins_of(port, &self.outputs, &self.workspaces).is_empty();
+                    }
                     self.form.monitor = Some(c.pick.clone());
                     self.refresh_labels();
                 }
@@ -793,12 +799,20 @@ impl SettingsApp {
             );
         }
         if let Some(MonitorPick::Port(port)) = &self.form.monitor {
-            let hint = if self.form.follow_monitor {
+            let twins = editor::twins_of(port, &self.outputs, &self.workspaces);
+            let mut hint = if self.form.follow_monitor {
                 "Matched by make and model, so it keeps working through a dock or another cable."
                     .to_owned()
             } else {
                 format!("Matched by port only: any monitor plugged into {port} gets the window.")
             };
+            if !twins.is_empty() {
+                hint = format!(
+                    "{hint} {} has the same make and model, so following can't tell them \
+                     apart (the lowest port name wins).",
+                    twins.join(", ")
+                );
+            }
             col = col
                 .push(
                     toggler(self.form.follow_monitor)

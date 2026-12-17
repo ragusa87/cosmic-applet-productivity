@@ -278,6 +278,27 @@ pub fn pick_for_rule(
     }
 }
 
+/// Other connected monitors with `port`'s make and model, which "Follow this
+/// monitor" can't tell apart from it.
+pub fn twins_of<'a>(
+    port: &str,
+    outputs: &'a [OutputSnapshot],
+    workspaces: &[WorkspaceSnapshot],
+) -> Vec<&'a str> {
+    let connected = connected_outputs(outputs, workspaces);
+    let Some(me) = connected.iter().find(|o| o.name == port) else {
+        return Vec::new();
+    };
+    if me.make.is_empty() && me.model.is_empty() {
+        return Vec::new();
+    }
+    connected
+        .iter()
+        .filter(|o| o.name != port && o.make == me.make && o.model == me.model)
+        .map(|o| o.name.as_str())
+        .collect()
+}
+
 /// Which workspaces the picker lists for a monitor choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsScope<'a> {
@@ -636,6 +657,16 @@ mod tests {
             destination_of(&MonitorPick::ANY, false, &o),
             Ok((None, None))
         );
+    }
+
+    #[test]
+    fn twins_share_make_and_model() {
+        let (w, mut o) = setup();
+        assert!(twins_of("DP-4", &o, &w).is_empty());
+        o[2].model = "27X".into();
+        assert_eq!(twins_of("DP-4", &o, &w), ["DP-5"]);
+        assert_eq!(twins_of("DP-5", &o, &w), ["DP-4"]);
+        assert!(twins_of("eDP-1", &o, &w).is_empty());
     }
 
     #[test]
