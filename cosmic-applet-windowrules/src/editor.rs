@@ -1,16 +1,21 @@
-use crate::decide::{output_has_workspace, resolve_selector, workspace_exists};
-use crate::models::{OutputSelector, Rule, WorkspaceTarget};
+use crate::decide::{
+    Resolved, output_has_workspace, resolve_filter, resolve_output, workspace_exists,
+};
+use crate::models::{MonitorFilter, Orientation, Place, Rule, WorkspaceTarget};
 use crate::rule_list::{
-    connected_outputs, destination, kind_phrase, output_display_name, summary, workspace_label,
+    connected_outputs, destination, output_display_name, summary, workspace_label,
 };
 use crate::wayland::{OutputSnapshot, WorkspaceSnapshot};
 
-const KINDS: [OutputSelector; 4] = [
-    OutputSelector::Builtin,
-    OutputSelector::External,
-    OutputSelector::Portrait,
-    OutputSelector::Landscape,
+/// The "Any monitor that is…" dropdowns: values and their labels, index-aligned.
+pub const PLACES: [Option<Place>; 3] = [None, Some(Place::Builtin), Some(Place::External)];
+pub const PLACE_LABELS: [&str; 3] = ["Built-in or external", "Built-in", "External"];
+pub const ORIENTATIONS: [Option<Orientation>; 3] = [
+    None,
+    Some(Orientation::Portrait),
+    Some(Orientation::Landscape),
 ];
+pub const ORIENTATION_LABELS: [&str; 3] = ["Any orientation", "Portrait", "Landscape"];
 
 /// The rule editor's monitor choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,13 +23,47 @@ pub enum MonitorPick {
     /// A connected monitor, by connector. Whether the rule follows it to
     /// other ports is the form's separate "follow" toggle.
     Port(String),
-    Kind(OutputSelector),
+    /// "Any monitor that is…": each axis `None` accepts either value, so
+    /// both `None` is "any monitor".
+    Matching {
+        place: Option<Place>,
+        orientation: Option<Orientation>,
+    },
     /// The edited rule's destination, kept as-is because no live choice
-    /// expresses it (monitor unplugged, or a legacy "any monitor" rule).
+    /// expresses it (monitor unplugged, or a filter the form can't build).
     Saved {
         target_output: Option<String>,
-        selector: Option<OutputSelector>,
+        filter: Option<MonitorFilter>,
     },
+}
+
+impl MonitorPick {
+    pub const ANY: Self = Self::Matching {
+        place: None,
+        orientation: None,
+    };
+
+    /// Whether both are the same radio entry; the "Any monitor that is…"
+    /// entry is one entry whatever its dropdowns say.
+    pub fn same_entry(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Matching { .. }, Self::Matching { .. })
+        ) || self == other
+    }
+
+    fn filter(&self) -> Option<MonitorFilter> {
+        match self {
+            Self::Port(_) => None,
+            Self::Matching { place, orientation } => MonitorFilter {
+                place: *place,
+                orientation: *orientation,
+                make_model: None,
+            }
+            .non_empty(),
+            Self::Saved { filter, .. } => filter.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,11 +73,12 @@ pub struct MonitorChoice {
     pub detail: String,
 }
 
-/// Monitor entries: each connected monitor, then each kind with the
-/// monitors it fits right now, then `saved` when given.
+/// Monitor entries: each connected monitor, then "Any monitor that is…"
+/// (carrying `current`'s axes when it is that entry), then `saved` when given.
 pub fn build_monitor_choices(
     outputs: &[OutputSnapshot],
     workspaces: &[WorkspaceSnapshot],
+    current: Option<&MonitorPick>,
     saved: Option<&MonitorPick>,
 ) -> Vec<MonitorChoice> {
     let connected = connected_outputs(outputs, workspaces);
@@ -63,39 +103,58 @@ pub fn build_monitor_choices(
             }
         })
         .collect();
-    for sel in KINDS {
-        let fits: Vec<&str> = connected
-            .iter()
-            .filter(|o| sel.matches(o))
-            .map(|o| o.name.as_str())
-            .collect();
-        let detail = if fits.is_empty() {
-            "Fits now: none connected".to_owned()
-        } else {
-            format!("Fits now: {}", fits.join(", "))
-        };
-        choices.push(MonitorChoice {
-            title: capitalize(&kind_phrase(&sel)),
-            detail,
-            pick: MonitorPick::Kind(sel),
-        });
-    }
-    if let Some(saved @ MonitorPick::Saved { .. }) = saved {
+    let matching = current
+        .filter(|c| matches!(c, MonitorPick::Matching { .. }))
+        .cloned()
+        .unwrap_or(MonitorPick::ANY);
+    let filter = matching.filter();
+    choices.push(MonitorChoice {
+        title: capitalize(
+            &filter
+                .as_ref()
+                .map_or("any monitor".to_owned(), MonitorFilter::phrase),
+        ),
+        detail: match &filter {
+            Some(f) => fits_detail(f, &connected),
+            None => "Wherever the workspace exists · narrow it down below".to_owned(),
+        },
+        pick: matching,
+    });
+    if let Some(saved @ MonitorPick::Saved { filter, .. }) = saved {
+        let fits = filter
+            .as_ref()
+            .is_some_and(|f| connected.iter().any(|o| f.matches(o)));
         choices.push(MonitorChoice {
             title: saved_title(saved),
-            detail: "Not connected right now — kept as saved".to_owned(),
+            detail: if fits {
+                "Kept as saved".to_owned()
+            } else {
+                "Not connected right now — kept as saved".to_owned()
+            },
             pick: saved.clone(),
         });
     }
     choices
 }
 
+fn fits_detail(filter: &MonitorFilter, connected: &[&OutputSnapshot]) -> String {
+    let fits: Vec<&str> = connected
+        .iter()
+        .filter(|o| filter.matches(o))
+        .map(|o| o.name.as_str())
+        .collect();
+    if fits.is_empty() {
+        "Fits now: none connected".to_owned()
+    } else {
+        format!("Fits now: {}", fits.join(", "))
+    }
+}
+
 fn saved_title(pick: &MonitorPick) -> String {
     match pick {
         MonitorPick::Saved {
-            selector: Some(sel),
-            ..
-        } => capitalize(&kind_phrase(sel)),
+            filter: Some(f), ..
+        } => capitalize(&f.phrase()),
         MonitorPick::Saved {
             target_output: Some(out),
             ..
@@ -118,24 +177,29 @@ pub fn explain(
     outputs: &[OutputSnapshot],
     workspaces: &[WorkspaceSnapshot],
 ) -> Vec<String> {
-    let Ok((target_output, output_selector)) = destination_of(pick, follow, outputs) else {
+    let Ok((target_output, monitor)) = destination_of(pick, follow, outputs) else {
         return Vec::new();
     };
     let mut rule = Rule::new("", target.clone());
     rule.target_output = target_output;
-    rule.output_selector = output_selector;
-    let now = target_output_for_rule(&rule, workspaces, outputs);
-    let mut lines = vec![match now {
-        Some(out) => format!("Windows go to {} — {out} right now.", summary(&rule)),
-        None => format!(
+    rule.monitor = monitor;
+    let resolved = resolve_output(&rule, workspaces, outputs);
+    let mut lines = vec![match resolved {
+        Resolved::On(out) => format!("Windows go to {} — {out} right now.", summary(&rule)),
+        Resolved::Any => format!(
+            "Windows go to {} on whichever monitor has it.",
+            workspace_label(target)
+        ),
+        Resolved::Missing => format!(
             "Windows go to {} — not connected right now.",
             summary(&rule)
         ),
     }];
-    if let MonitorPick::Kind(sel) = pick {
-        let fits: Vec<&str> = connected_outputs(outputs, workspaces)
-            .into_iter()
-            .filter(|o| sel.matches(o))
+    let connected = connected_outputs(outputs, workspaces);
+    if let Some(filter) = &rule.monitor {
+        let fits: Vec<&str> = connected
+            .iter()
+            .filter(|o| filter.matches(o))
             .map(|o| o.name.as_str())
             .collect();
         if fits.len() > 1 {
@@ -145,23 +209,27 @@ pub fn explain(
             ));
         }
     }
-    lines.push(format!(
-        "When {} isn't connected, the next rule for this window is tried; with \
-         none, the window stays where it opened.",
-        destination(&rule)
-    ));
-    lines
-}
-
-fn target_output_for_rule<'a>(
-    rule: &'a Rule,
-    workspaces: &[WorkspaceSnapshot],
-    outputs: &'a [OutputSnapshot],
-) -> Option<&'a str> {
-    match crate::decide::resolve_output(rule, workspaces, outputs) {
-        crate::decide::Resolved::On(out) => Some(out),
-        _ => None,
+    if resolved == Resolved::Any {
+        let having: Vec<&str> = connected
+            .iter()
+            .filter(|o| workspace_exists(target, Some(&o.name), workspaces))
+            .map(|o| o.name.as_str())
+            .collect();
+        if having.len() > 1 {
+            lines.push(format!(
+                "{} exists on {}; the first one COSMIC lists gets the window.",
+                workspace_label(target),
+                having.join(", ")
+            ));
+        }
+    } else {
+        lines.push(format!(
+            "When {} isn't connected, the next rule for this window is tried; with \
+             none, the window stays where it opened.",
+            destination(&rule)
+        ));
     }
+    lines
 }
 
 /// The form state that reproduces `rule`'s destination: `(pick, follow)`.
@@ -172,43 +240,83 @@ pub fn pick_for_rule(
 ) -> (MonitorPick, bool) {
     let saved = || MonitorPick::Saved {
         target_output: rule.target_output.clone(),
-        selector: rule.output_selector.clone(),
+        filter: rule.monitor.clone(),
     };
-    match (&rule.output_selector, &rule.target_output) {
-        (Some(OutputSelector::MakeModel { make, model }), _) => {
-            connected_outputs(outputs, workspaces)
-                .into_iter()
-                .find(|o| &o.make == make && &o.model == model)
-                .map_or((saved(), false), |o| {
-                    (MonitorPick::Port(o.name.clone()), true)
-                })
-        }
-        (Some(sel), _) => (MonitorPick::Kind(sel.clone()), false),
+    match (&rule.monitor, &rule.target_output) {
+        (
+            Some(MonitorFilter {
+                place,
+                orientation,
+                make_model: None,
+            }),
+            _,
+        ) => (
+            MonitorPick::Matching {
+                place: *place,
+                orientation: *orientation,
+            },
+            false,
+        ),
+        (
+            Some(MonitorFilter {
+                place: None,
+                orientation: None,
+                make_model: Some(mm),
+            }),
+            _,
+        ) => connected_outputs(outputs, workspaces)
+            .into_iter()
+            .find(|o| o.make == mm.make && o.model == mm.model)
+            .map_or((saved(), false), |o| {
+                (MonitorPick::Port(o.name.clone()), true)
+            }),
         (None, Some(out)) if output_has_workspace(out, workspaces) => {
             (MonitorPick::Port(out.clone()), false)
         }
+        (None, None) => (MonitorPick::ANY, false),
         _ => (saved(), false),
     }
 }
 
-/// The connector whose workspaces the picker lists right now.
-pub fn target_output<'a>(
+/// Which workspaces the picker lists for a monitor choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsScope<'a> {
+    Monitor(&'a str),
+    /// Any monitor: every workspace name, once.
+    Everywhere,
+    /// The choice resolves to no connected monitor.
+    Nowhere,
+}
+
+impl<'a> WsScope<'a> {
+    pub fn monitor(self) -> Option<&'a str> {
+        match self {
+            Self::Monitor(out) => Some(out),
+            Self::Everywhere | Self::Nowhere => None,
+        }
+    }
+}
+
+pub fn ws_scope<'a>(
     pick: &'a MonitorPick,
     outputs: &'a [OutputSnapshot],
     workspaces: &[WorkspaceSnapshot],
-) -> Option<&'a str> {
+) -> WsScope<'a> {
+    let on = |out: Option<&'a str>| out.map_or(WsScope::Nowhere, WsScope::Monitor);
     match pick {
-        MonitorPick::Port(p) => Some(p.as_str()),
-        MonitorPick::Kind(sel)
+        MonitorPick::Port(p) => WsScope::Monitor(p.as_str()),
+        MonitorPick::Matching { .. }
         | MonitorPick::Saved {
-            selector: Some(sel),
-            ..
-        } => resolve_selector(sel, workspaces, outputs),
+            filter: Some(_), ..
+        } => match pick.filter() {
+            Some(f) => on(resolve_filter(&f, workspaces, outputs)),
+            None => WsScope::Everywhere,
+        },
         MonitorPick::Saved {
             target_output: Some(out),
             ..
-        } if output_has_workspace(out, workspaces) => Some(out.as_str()),
-        MonitorPick::Saved { .. } => None,
+        } => on(output_has_workspace(out, workspaces).then_some(out.as_str())),
+        MonitorPick::Saved { .. } => WsScope::Everywhere,
     }
 }
 
@@ -221,37 +329,51 @@ pub struct WsChoice {
     pub unpinned: bool,
 }
 
-/// Workspaces of `output`, plus `selected` flagged missing when it isn't
+/// Workspaces in `scope`, plus `selected` flagged missing when it isn't
 /// among them (so switching monitors never silently drops the choice).
 pub fn build_ws_choices(
-    output: Option<&str>,
+    scope: WsScope<'_>,
     workspaces: &[WorkspaceSnapshot],
     selected: Option<&WorkspaceTarget>,
 ) -> Vec<WsChoice> {
-    let mut choices: Vec<WsChoice> = match output {
-        Some(out) => workspaces
-            .iter()
-            .filter(|w| w.output_name.as_deref() == Some(out))
-            .map(|w| {
-                let target = if w.name.is_empty() {
-                    WorkspaceTarget::ByIndex(w.index)
-                } else {
-                    WorkspaceTarget::ByName(w.name.clone())
-                };
-                let mut label = workspace_label(&target);
-                if !w.is_pinned {
-                    label.push_str(" · not pinned");
-                }
-                WsChoice {
-                    label,
-                    target,
-                    missing: false,
-                    unpinned: !w.is_pinned,
-                }
-            })
-            .collect(),
-        None => Vec::new(),
-    };
+    let in_scope = workspaces.iter().filter(|w| match scope {
+        WsScope::Monitor(out) => w.output_name.as_deref() == Some(out),
+        WsScope::Everywhere => true,
+        WsScope::Nowhere => false,
+    });
+    // Across monitors a name repeats; it's one choice, unpinned only when no
+    // copy of it is pinned.
+    let mut found: Vec<(u32, WorkspaceTarget, bool)> = Vec::new();
+    for w in in_scope {
+        let target = if w.name.is_empty() {
+            WorkspaceTarget::ByIndex(w.index)
+        } else {
+            WorkspaceTarget::ByName(w.name.clone())
+        };
+        match found.iter_mut().find(|(_, t, _)| *t == target) {
+            Some((index, _, unpinned)) => {
+                *index = (*index).min(w.index);
+                *unpinned &= !w.is_pinned;
+            }
+            None => found.push((w.index, target, !w.is_pinned)),
+        }
+    }
+    found.sort_by_key(|(index, _, _)| *index);
+    let mut choices: Vec<WsChoice> = found
+        .into_iter()
+        .map(|(_, target, unpinned)| {
+            let mut label = workspace_label(&target);
+            if unpinned {
+                label.push_str(" · not pinned");
+            }
+            WsChoice {
+                label,
+                target,
+                missing: false,
+                unpinned,
+            }
+        })
+        .collect();
     if let Some(sel) = selected
         && !choices.iter().any(|c| &c.target == sel)
     {
@@ -265,12 +387,12 @@ pub fn build_ws_choices(
     choices
 }
 
-/// Turn the form's choice into the rule's `(target_output, output_selector)`.
+/// Turn the form's choice into the rule's `(target_output, monitor)`.
 pub fn destination_of(
     pick: &MonitorPick,
     follow: bool,
     outputs: &[OutputSnapshot],
-) -> Result<(Option<String>, Option<OutputSelector>), String> {
+) -> Result<(Option<String>, Option<MonitorFilter>), String> {
     match pick {
         MonitorPick::Port(p) if !follow => Ok((Some(p.clone()), None)),
         MonitorPick::Port(p) => {
@@ -283,19 +405,13 @@ pub fn destination_of(
                     "{p} doesn't report a make or model; turn off \"Follow this monitor\"."
                 ));
             }
-            Ok((
-                None,
-                Some(OutputSelector::MakeModel {
-                    make: o.make.clone(),
-                    model: o.model.clone(),
-                }),
-            ))
+            Ok((None, Some(MonitorFilter::make_model(&o.make, &o.model))))
         }
-        MonitorPick::Kind(sel) => Ok((None, Some(sel.clone()))),
+        MonitorPick::Matching { .. } => Ok((None, pick.filter())),
         MonitorPick::Saved {
             target_output,
-            selector,
-        } => Ok((target_output.clone(), selector.clone())),
+            filter,
+        } => Ok((target_output.clone(), filter.clone())),
     }
 }
 
@@ -307,19 +423,31 @@ pub fn workspace_warning(
     workspaces: &[WorkspaceSnapshot],
 ) -> Option<String> {
     let label = workspace_label(target);
-    let now = target_output(pick, outputs, workspaces)?;
+    let now = match ws_scope(pick, outputs, workspaces) {
+        WsScope::Monitor(now) => now,
+        WsScope::Everywhere => {
+            return (!workspace_exists(target, None, workspaces)).then(|| {
+                format!(
+                    "{label} doesn't exist on any monitor right now. Workspaces aren't \
+                     created for you, so the move would be skipped."
+                )
+            });
+        }
+        WsScope::Nowhere => return None,
+    };
     if !workspace_exists(target, Some(now), workspaces) {
         return Some(format!(
             "{label} doesn't exist on {now} right now. Workspaces aren't created \
              for you, so the move would be skipped."
         ));
     }
-    let MonitorPick::Kind(sel) = pick else {
+    let MonitorPick::Matching { .. } = pick else {
         return None;
     };
+    let filter = pick.filter()?;
     let lacking: Vec<&str> = connected_outputs(outputs, workspaces)
         .into_iter()
-        .filter(|o| sel.matches(o) && o.name != now)
+        .filter(|o| filter.matches(o) && o.name != now)
         .filter(|o| !workspace_exists(target, Some(&o.name), workspaces))
         .map(|o| o.name.as_str())
         .collect();
@@ -378,18 +506,33 @@ mod tests {
         WorkspaceTarget::ByName(n.into())
     }
 
+    fn matching(place: Option<Place>, orientation: Option<Orientation>) -> MonitorPick {
+        MonitorPick::Matching { place, orientation }
+    }
+
     #[test]
-    fn monitor_choices_list_ports_then_kinds() {
+    fn monitor_choices_list_ports_then_matching() {
         let (w, o) = setup();
-        let c = build_monitor_choices(&o, &w, None);
-        assert_eq!(c.len(), 7);
+        let c = build_monitor_choices(&o, &w, None, None);
+        assert_eq!(c.len(), 4);
         assert_eq!(c[0].pick, MonitorPick::Port("DP-4".into()));
         assert_eq!(c[0].title, "Acme 27X  (DP-4)");
         assert_eq!(c[0].detail, "external · landscape · 3 workspaces");
         assert_eq!(c[2].title, "Built-in screen  (eDP-1)");
-        assert_eq!(c[3].title, "The built-in screen");
-        assert_eq!(c[3].detail, "Fits now: eDP-1");
-        assert_eq!(c[4].detail, "Fits now: DP-4, DP-5");
+        assert_eq!(c[3].pick, MonitorPick::ANY);
+        assert_eq!(c[3].title, "Any monitor");
+    }
+
+    #[test]
+    fn matching_entry_reflects_current_axes() {
+        let (w, o) = setup();
+        let current = matching(Some(Place::External), Some(Orientation::Landscape));
+        let c = build_monitor_choices(&o, &w, Some(&current), None);
+        assert_eq!(c[3].pick, current);
+        assert_eq!(c[3].title, "Any external landscape monitor");
+        assert_eq!(c[3].detail, "Fits now: DP-4");
+        assert!(c[3].pick.same_entry(&MonitorPick::ANY));
+        assert!(!c[0].pick.same_entry(&MonitorPick::ANY));
     }
 
     #[test]
@@ -397,21 +540,21 @@ mod tests {
         let (w, o) = setup();
         let saved = MonitorPick::Saved {
             target_output: Some("HDMI-A-1".into()),
-            selector: None,
+            filter: None,
         };
-        let c = build_monitor_choices(&o, &w, Some(&saved));
+        let c = build_monitor_choices(&o, &w, None, Some(&saved));
         assert_eq!(c.last().map(|c| c.title.as_str()), Some("Port HDMI-A-1"));
     }
 
     #[test]
     fn workspaces_come_from_the_picked_monitor_only() {
         let (w, o) = setup();
-        let pick = MonitorPick::Kind(OutputSelector::Builtin);
-        let target = target_output(&pick, &o, &w);
-        assert_eq!(target, Some("eDP-1"));
+        let pick = matching(Some(Place::Builtin), None);
+        let scope = ws_scope(&pick, &o, &w);
+        assert_eq!(scope, WsScope::Monitor("eDP-1"));
         let mut w = w;
         w[1].is_pinned = true;
-        let c = build_ws_choices(target, &w, None);
+        let c = build_ws_choices(scope, &w, None);
         let labels: Vec<_> = c.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, ["Workspace 1 · not pinned", "Workspace 2"]);
         assert!(c[0].unpinned);
@@ -419,16 +562,38 @@ mod tests {
     }
 
     #[test]
-    fn kind_resolves_to_lowest_port() {
+    fn any_monitor_lists_each_workspace_name_once() {
+        let (mut w, o) = setup();
+        assert_eq!(ws_scope(&MonitorPick::ANY, &o, &w), WsScope::Everywhere);
+        w[2].is_pinned = true;
+        let c = build_ws_choices(WsScope::Everywhere, &w, Some(&name("2")));
+        let labels: Vec<_> = c.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Workspace 1",
+                "Workspace 2 · not pinned",
+                "Workspace 3 · not pinned"
+            ]
+        );
+        assert!(c.iter().all(|c| !c.missing));
+    }
+
+    #[test]
+    fn filter_resolves_to_lowest_port() {
         let (w, o) = setup();
-        let pick = MonitorPick::Kind(OutputSelector::External);
-        assert_eq!(target_output(&pick, &o, &w), Some("DP-4"));
+        let pick = matching(Some(Place::External), None);
+        assert_eq!(ws_scope(&pick, &o, &w), WsScope::Monitor("DP-4"));
+        let pick = matching(Some(Place::External), Some(Orientation::Portrait));
+        assert_eq!(ws_scope(&pick, &o, &w), WsScope::Monitor("DP-5"));
+        let pick = matching(Some(Place::Builtin), Some(Orientation::Portrait));
+        assert_eq!(ws_scope(&pick, &o, &w), WsScope::Nowhere);
     }
 
     #[test]
     fn selected_workspace_missing_on_new_monitor_is_kept_and_flagged() {
         let (w, _) = setup();
-        let c = build_ws_choices(Some("eDP-1"), &w, Some(&name("3")));
+        let c = build_ws_choices(WsScope::Monitor("eDP-1"), &w, Some(&name("3")));
         assert_eq!(c.len(), 3);
         assert!(c[2].missing);
         assert_eq!(c[2].label, "Workspace 3 · missing");
@@ -443,17 +608,33 @@ mod tests {
         );
         assert_eq!(
             destination_of(&MonitorPick::Port("DP-4".into()), true, &o),
+            Ok((None, Some(MonitorFilter::make_model("Acme", "27X"))))
+        );
+        assert_eq!(
+            destination_of(&matching(None, Some(Orientation::Portrait)), false, &o),
             Ok((
                 None,
-                Some(OutputSelector::MakeModel {
-                    make: "Acme".into(),
-                    model: "27X".into()
+                Some(MonitorFilter::orientation(Orientation::Portrait))
+            ))
+        );
+        assert_eq!(
+            destination_of(
+                &matching(Some(Place::External), Some(Orientation::Landscape)),
+                false,
+                &o
+            ),
+            Ok((
+                None,
+                Some(MonitorFilter {
+                    place: Some(Place::External),
+                    orientation: Some(Orientation::Landscape),
+                    make_model: None,
                 })
             ))
         );
         assert_eq!(
-            destination_of(&MonitorPick::Kind(OutputSelector::Portrait), false, &o),
-            Ok((None, Some(OutputSelector::Portrait)))
+            destination_of(&MonitorPick::ANY, false, &o),
+            Ok((None, None))
         );
     }
 
@@ -467,16 +648,13 @@ mod tests {
     fn pick_round_trips_rules() {
         let (w, o) = setup();
         let mut r = Rule::new("a", name("1"));
-        r.output_selector = Some(OutputSelector::MakeModel {
-            make: "Acme".into(),
-            model: "24P".into(),
-        });
+        r.monitor = Some(MonitorFilter::make_model("Acme", "24P"));
         assert_eq!(
             pick_for_rule(&r, &o, &w),
             (MonitorPick::Port("DP-5".into()), true)
         );
 
-        r.output_selector = None;
+        r.monitor = None;
         r.target_output = Some("DP-4".into());
         assert_eq!(
             pick_for_rule(&r, &o, &w),
@@ -489,24 +667,48 @@ mod tests {
             destination_of(&pick, false, &o),
             Ok((Some("HDMI-A-1".into()), None))
         );
+
+        r.target_output = None;
+        assert_eq!(pick_for_rule(&r, &o, &w), (MonitorPick::ANY, false));
+
+        let both = MonitorFilter {
+            place: Some(Place::External),
+            orientation: Some(Orientation::Landscape),
+            make_model: None,
+        };
+        r.monitor = Some(both.clone());
+        let (pick, _) = pick_for_rule(&r, &o, &w);
+        assert_eq!(destination_of(&pick, false, &o), Ok((None, Some(both))));
+
+        let mut rotated_dell = MonitorFilter::make_model("Acme", "27X");
+        rotated_dell.orientation = Some(Orientation::Portrait);
+        r.monitor = Some(rotated_dell.clone());
+        let (pick, _) = pick_for_rule(&r, &o, &w);
+        assert!(matches!(pick, MonitorPick::Saved { .. }));
+        assert_eq!(
+            destination_of(&pick, false, &o),
+            Ok((None, Some(rotated_dell)))
+        );
     }
 
     #[test]
     fn warns_when_workspace_missing_now_or_on_other_fitting_monitor() {
         let (w, o) = setup();
-        let builtin = MonitorPick::Kind(OutputSelector::Builtin);
+        let builtin = matching(Some(Place::Builtin), None);
         assert!(workspace_warning(&builtin, &name("3"), &o, &w).is_some());
         assert!(workspace_warning(&builtin, &name("2"), &o, &w).is_none());
-        let external = MonitorPick::Kind(OutputSelector::External);
+        let external = matching(Some(Place::External), None);
         let warn = workspace_warning(&external, &name("2"), &o, &w);
         assert!(warn.is_some_and(|s| s.contains("DP-5")));
+        assert!(workspace_warning(&MonitorPick::ANY, &name("3"), &o, &w).is_none());
+        assert!(workspace_warning(&MonitorPick::ANY, &name("9"), &o, &w).is_some());
     }
 
     #[test]
     fn explain_names_destination_and_fallback() {
         let (w, o) = setup();
         let lines = explain(
-            &MonitorPick::Kind(OutputSelector::External),
+            &matching(Some(Place::External), None),
             false,
             &name("2"),
             &o,
@@ -518,5 +720,17 @@ mod tests {
         );
         assert!(lines[1].contains("DP-4, DP-5"));
         assert!(lines[2].starts_with("When any external monitor isn't connected"));
+    }
+
+    #[test]
+    fn explain_any_monitor_has_no_fallback_line() {
+        let (w, o) = setup();
+        let lines = explain(&MonitorPick::ANY, false, &name("1"), &o, &w);
+        assert_eq!(
+            lines[0],
+            "Windows go to Workspace 1 on whichever monitor has it."
+        );
+        assert!(lines[1].contains("first one COSMIC lists"));
+        assert_eq!(lines.len(), 2);
     }
 }

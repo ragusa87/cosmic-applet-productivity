@@ -4,6 +4,7 @@ use uuid::Uuid;
 use crate::wayland::OutputSnapshot;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "StoredRule")]
 pub struct Rule {
     pub id: Uuid,
     pub label: String,
@@ -28,14 +29,62 @@ pub struct Rule {
     /// shares the IDE's `app_id` but has no title and shouldn't be moved).
     #[serde(default = "default_skip_empty_title")]
     pub skip_empty_title: bool,
-    /// Pick the monitor by a property instead of by connector. When set, it
-    /// takes precedence over `target_output` (which is then left `None`).
+    /// Pick the monitor by its properties instead of by connector. When set,
+    /// it takes precedence over `target_output` (which is then left `None`).
+    /// Never an empty filter: "any monitor" is `None` with no `target_output`.
     #[serde(default)]
-    pub output_selector: Option<OutputSelector>,
+    pub monitor: Option<MonitorFilter>,
 }
 
 fn default_skip_empty_title() -> bool {
     true
+}
+
+/// What the config may hold: today's fields plus the single-property
+/// `output_selector` that `monitor` replaced, folded in on load.
+#[derive(Deserialize)]
+struct StoredRule {
+    id: Uuid,
+    label: String,
+    enabled: bool,
+    app_id: String,
+    title_contains: Option<String>,
+    target: WorkspaceTarget,
+    #[serde(default)]
+    target_output: Option<String>,
+    #[serde(default)]
+    switch_to_workspace: bool,
+    #[serde(default = "default_skip_empty_title")]
+    skip_empty_title: bool,
+    #[serde(default)]
+    monitor: Option<MonitorFilter>,
+    #[serde(default)]
+    output_selector: Option<LegacySelector>,
+}
+
+impl From<StoredRule> for Rule {
+    fn from(s: StoredRule) -> Self {
+        let monitor = s
+            .monitor
+            .or_else(|| s.output_selector.map(MonitorFilter::from))
+            .and_then(MonitorFilter::non_empty);
+        Self {
+            id: s.id,
+            label: s.label,
+            enabled: s.enabled,
+            app_id: s.app_id,
+            title_contains: s.title_contains,
+            target: s.target,
+            target_output: if monitor.is_some() {
+                None
+            } else {
+                s.target_output
+            },
+            switch_to_workspace: s.switch_to_workspace,
+            skip_empty_title: s.skip_empty_title,
+            monitor,
+        }
+    }
 }
 
 impl Rule {
@@ -69,7 +118,7 @@ impl Rule {
             target_output: None,
             switch_to_workspace: false,
             skip_empty_title: true,
-            output_selector: None,
+            monitor: None,
         }
     }
 
@@ -110,43 +159,138 @@ impl Rule {
         self.matches_same_windows(other)
             && self.target == other.target
             && self.target_output == other.target_output
-            && self.output_selector == other.output_selector
+            && self.monitor == other.monitor
     }
 }
 
-/// Picks a monitor by what it is rather than which port it's plugged into.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum OutputSelector {
-    /// Rotated by 90° or 270°.
-    Portrait,
-    Landscape,
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Place {
     /// The laptop's own panel (`eDP-*` / `LVDS-*` / `DSI-*`).
     Builtin,
     External,
-    MakeModel {
-        make: String,
-        model: String,
-    },
 }
 
-impl OutputSelector {
-    pub fn matches(&self, output: &OutputSnapshot) -> bool {
-        match self {
-            Self::Portrait => output.portrait,
-            Self::Landscape => !output.portrait,
-            Self::Builtin => output.builtin,
-            Self::External => !output.builtin,
-            Self::MakeModel { make, model } => output.make == *make && output.model == *model,
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Orientation {
+    /// Rotated by 90° or 270°.
+    Portrait,
+    Landscape,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MakeModel {
+    pub make: String,
+    pub model: String,
+}
+
+/// Picks a monitor by what it is rather than which port it's plugged into.
+/// Each axis left `None` accepts any monitor; a monitor must satisfy every
+/// axis that is set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MonitorFilter {
+    #[serde(default)]
+    pub place: Option<Place>,
+    #[serde(default)]
+    pub orientation: Option<Orientation>,
+    #[serde(default)]
+    pub make_model: Option<MakeModel>,
+}
+
+impl MonitorFilter {
+    pub fn place(place: Place) -> Self {
+        Self {
+            place: Some(place),
+            ..Self::default()
         }
     }
 
-    pub fn describe(&self) -> String {
-        match self {
-            Self::Portrait => "portrait monitor".to_owned(),
-            Self::Landscape => "landscape monitor".to_owned(),
-            Self::Builtin => "built-in screen".to_owned(),
-            Self::External => "external monitor".to_owned(),
-            Self::MakeModel { make, model } => format!("{make} {model}"),
+    pub fn orientation(orientation: Orientation) -> Self {
+        Self {
+            orientation: Some(orientation),
+            ..Self::default()
+        }
+    }
+
+    pub fn make_model(make: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            make_model: Some(MakeModel {
+                make: make.into(),
+                model: model.into(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.place.is_none() && self.orientation.is_none() && self.make_model.is_none()
+    }
+
+    /// `None` for the empty filter, which a rule stores as "any monitor".
+    pub fn non_empty(self) -> Option<Self> {
+        (!self.is_empty()).then_some(self)
+    }
+
+    pub fn matches(&self, output: &OutputSnapshot) -> bool {
+        let place = self.place.is_none_or(|p| match p {
+            Place::Builtin => output.builtin,
+            Place::External => !output.builtin,
+        });
+        let orientation = self.orientation.is_none_or(|o| match o {
+            Orientation::Portrait => output.portrait,
+            Orientation::Landscape => !output.portrait,
+        });
+        let make_model = self
+            .make_model
+            .as_ref()
+            .is_none_or(|mm| output.make == mm.make && output.model == mm.model);
+        place && orientation && make_model
+    }
+
+    /// The monitors it accepts, as a phrase following "on": "the built-in
+    /// screen", "any external landscape monitor", "Dell U2720Q (any port)".
+    pub fn phrase(&self) -> String {
+        let shape = self.orientation.map(|o| match o {
+            Orientation::Portrait => "portrait",
+            Orientation::Landscape => "landscape",
+        });
+        let in_shape = |s: String| match shape {
+            Some(o) => format!("{s} in {o}"),
+            None => s,
+        };
+        match (&self.make_model, self.place) {
+            (Some(mm), _) => in_shape(format!("{} {} (any port)", mm.make, mm.model)),
+            (None, Some(Place::Builtin)) => in_shape("the built-in screen".to_owned()),
+            (None, place) => {
+                let mut words = vec!["any"];
+                if place == Some(Place::External) {
+                    words.push("external");
+                }
+                words.extend(shape);
+                words.push("monitor");
+                words.join(" ")
+            }
+        }
+    }
+}
+
+/// The single-property selector rules were saved with before `MonitorFilter`.
+#[derive(Deserialize)]
+enum LegacySelector {
+    Portrait,
+    Landscape,
+    Builtin,
+    External,
+    MakeModel { make: String, model: String },
+}
+
+impl From<LegacySelector> for MonitorFilter {
+    fn from(s: LegacySelector) -> Self {
+        match s {
+            LegacySelector::Portrait => Self::orientation(Orientation::Portrait),
+            LegacySelector::Landscape => Self::orientation(Orientation::Landscape),
+            LegacySelector::Builtin => Self::place(Place::Builtin),
+            LegacySelector::External => Self::place(Place::External),
+            LegacySelector::MakeModel { make, model } => Self::make_model(make, model),
         }
     }
 }
@@ -181,7 +325,7 @@ mod tests {
             target_output: None,
             switch_to_workspace: false,
             skip_empty_title: true,
-            output_selector: None,
+            monitor: None,
         }
     }
 
@@ -197,32 +341,62 @@ mod tests {
     }
 
     #[test]
-    fn selector_matches_properties() {
+    fn filter_matches_every_set_axis() {
         let laptop = output("eDP-1", false);
         let rotated = output("DP-1", true);
-        assert!(OutputSelector::Portrait.matches(&rotated));
-        assert!(!OutputSelector::Portrait.matches(&laptop));
-        assert!(OutputSelector::Landscape.matches(&laptop));
-        assert!(OutputSelector::Builtin.matches(&laptop));
-        assert!(!OutputSelector::Builtin.matches(&rotated));
-        assert!(OutputSelector::External.matches(&rotated));
-        let mm = OutputSelector::MakeModel {
-            make: "Acme".into(),
-            model: "27X".into(),
+        let flat = output("DP-2", false);
+        let portrait = MonitorFilter::orientation(Orientation::Portrait);
+        assert!(portrait.matches(&rotated));
+        assert!(!portrait.matches(&laptop));
+        assert!(MonitorFilter::orientation(Orientation::Landscape).matches(&laptop));
+        assert!(MonitorFilter::place(Place::Builtin).matches(&laptop));
+        assert!(!MonitorFilter::place(Place::Builtin).matches(&rotated));
+        assert!(MonitorFilter::place(Place::External).matches(&rotated));
+        assert!(MonitorFilter::make_model("Acme", "27X").matches(&rotated));
+        assert!(!MonitorFilter::make_model("Acme", "24Y").matches(&rotated));
+
+        let external_landscape = MonitorFilter {
+            place: Some(Place::External),
+            orientation: Some(Orientation::Landscape),
+            make_model: None,
         };
-        assert!(mm.matches(&rotated));
-        let other = OutputSelector::MakeModel {
-            make: "Acme".into(),
-            model: "24Y".into(),
-        };
-        assert!(!other.matches(&rotated));
+        assert!(external_landscape.matches(&flat));
+        assert!(!external_landscape.matches(&laptop));
+        assert!(!external_landscape.matches(&rotated));
+        assert!(MonitorFilter::default().matches(&laptop));
     }
 
     #[test]
-    fn duplicate_considers_selector() {
+    fn filter_phrases() {
+        assert_eq!(MonitorFilter::default().phrase(), "any monitor");
+        assert_eq!(
+            MonitorFilter::place(Place::Builtin).phrase(),
+            "the built-in screen"
+        );
+        assert_eq!(
+            MonitorFilter::orientation(Orientation::Portrait).phrase(),
+            "any portrait monitor"
+        );
+        let external_landscape = MonitorFilter {
+            place: Some(Place::External),
+            orientation: Some(Orientation::Landscape),
+            make_model: None,
+        };
+        assert_eq!(
+            external_landscape.phrase(),
+            "any external landscape monitor"
+        );
+        let mut mm = MonitorFilter::make_model("Dell", "U2720Q");
+        assert_eq!(mm.phrase(), "Dell U2720Q (any port)");
+        mm.orientation = Some(Orientation::Portrait);
+        assert_eq!(mm.phrase(), "Dell U2720Q (any port) in portrait");
+    }
+
+    #[test]
+    fn duplicate_considers_monitor() {
         let a = make_rule("code", None, true);
         let mut b = a.clone();
-        b.output_selector = Some(OutputSelector::Portrait);
+        b.monitor = Some(MonitorFilter::orientation(Orientation::Portrait));
         assert!(!a.is_duplicate_of(&b));
     }
 

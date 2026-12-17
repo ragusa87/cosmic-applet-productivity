@@ -1,5 +1,5 @@
 use crate::decide::{Resolved, output_has_workspace, resolve_output, workspace_exists};
-use crate::models::{OutputSelector, Rule, WorkspaceTarget};
+use crate::models::{Rule, WorkspaceTarget};
 use crate::wayland::{OutputSnapshot, WorkspaceSnapshot};
 
 pub fn workspace_label(target: &WorkspaceTarget) -> String {
@@ -21,18 +21,10 @@ pub fn output_display_name(o: &OutputSnapshot) -> String {
     o.description.clone().unwrap_or_else(|| o.name.clone())
 }
 
-pub fn kind_phrase(sel: &OutputSelector) -> String {
-    match sel {
-        OutputSelector::Builtin => "the built-in screen".to_owned(),
-        OutputSelector::MakeModel { make, model } => format!("{make} {model} (any port)"),
-        other => format!("any {}", other.describe()),
-    }
-}
-
 /// Where the rule sends windows, as a phrase following "on".
 pub fn destination(rule: &Rule) -> String {
-    match (&rule.output_selector, &rule.target_output) {
-        (Some(sel), _) => kind_phrase(sel),
+    match (&rule.monitor, &rule.target_output) {
+        (Some(filter), _) => filter.phrase(),
         (None, Some(out)) => format!("port {out} only"),
         (None, None) => "any monitor".to_owned(),
     }
@@ -66,7 +58,7 @@ impl RuleStatus {
             Self::MissingWorkspace { workspace, output } => {
                 format!("▲ Won't work — no {workspace} on {output} (not created)")
             }
-            Self::NoMonitor => match (&rule.output_selector, &rule.target_output) {
+            Self::NoMonitor => match (&rule.monitor, &rule.target_output) {
                 (None, Some(out)) => format!("✕ Skipped — {out} not connected"),
                 _ => format!("✕ Skipped — {} not connected", destination(rule)),
             },
@@ -164,6 +156,7 @@ pub fn connected_outputs<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{MonitorFilter, Orientation, Place};
 
     fn ws(name: &str, index: u32, output: &str) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
@@ -186,10 +179,10 @@ mod tests {
         }
     }
 
-    fn rule(app: &str, ws: &str, output: Option<&str>, sel: Option<OutputSelector>) -> Rule {
+    fn rule(app: &str, ws: &str, output: Option<&str>, filter: Option<MonitorFilter>) -> Rule {
         let mut r = Rule::new(app, WorkspaceTarget::ByName(ws.into()));
         r.target_output = output.map(Into::into);
-        r.output_selector = sel;
+        r.monitor = filter;
         r
     }
 
@@ -209,21 +202,28 @@ mod tests {
     #[test]
     fn summary_wording() {
         assert_eq!(
-            summary(&rule("a", "2", None, Some(OutputSelector::Builtin))),
+            summary(&rule(
+                "a",
+                "2",
+                None,
+                Some(MonitorFilter::place(Place::Builtin))
+            )),
             "Workspace 2 on the built-in screen"
         );
         assert_eq!(
-            summary(&rule("a", "2", None, Some(OutputSelector::Portrait))),
+            summary(&rule(
+                "a",
+                "2",
+                None,
+                Some(MonitorFilter::orientation(Orientation::Portrait))
+            )),
             "Workspace 2 on any portrait monitor"
         );
         assert_eq!(
             summary(&rule("a", "1", Some("DP-4"), None)),
             "Workspace 1 on port DP-4 only"
         );
-        let mm = OutputSelector::MakeModel {
-            make: "Dell".into(),
-            model: "U2720Q".into(),
-        };
+        let mm = MonitorFilter::make_model("Dell", "U2720Q");
         assert_eq!(
             summary(&rule("a", "1", None, Some(mm))),
             "Workspace 1 on Dell U2720Q (any port)"
@@ -236,7 +236,12 @@ mod tests {
     #[test]
     fn active_resolves_port() {
         let (w, o) = setup();
-        let rules = vec![rule("a", "2", None, Some(OutputSelector::Builtin))];
+        let rules = vec![rule(
+            "a",
+            "2",
+            None,
+            Some(MonitorFilter::place(Place::Builtin)),
+        )];
         assert_eq!(
             rule_status(&rules, 0, &w, &o),
             RuleStatus::Active(Some("eDP-1".into()))
@@ -246,7 +251,12 @@ mod tests {
     #[test]
     fn missing_workspace_is_reported() {
         let (w, o) = setup();
-        let rules = vec![rule("a", "3", None, Some(OutputSelector::Builtin))];
+        let rules = vec![rule(
+            "a",
+            "3",
+            None,
+            Some(MonitorFilter::place(Place::Builtin)),
+        )];
         assert_eq!(
             rule_status(&rules, 0, &w, &o),
             RuleStatus::MissingWorkspace {
@@ -270,7 +280,7 @@ mod tests {
         let (w, o) = setup();
         let rules = vec![
             rule("a", "2", Some("DP-4"), None),
-            rule("a", "1", None, Some(OutputSelector::Builtin)),
+            rule("a", "1", None, Some(MonitorFilter::place(Place::Builtin))),
         ];
         assert_eq!(rule_status(&rules, 1, &w, &o), RuleStatus::Standby);
     }
@@ -280,7 +290,7 @@ mod tests {
         let (w, o) = setup();
         let rules = vec![
             rule("a", "2", Some("HDMI-A-1"), None),
-            rule("a", "1", None, Some(OutputSelector::Builtin)),
+            rule("a", "1", None, Some(MonitorFilter::place(Place::Builtin))),
         ];
         assert_eq!(
             rule_status(&rules, 1, &w, &o),
@@ -293,7 +303,10 @@ mod tests {
         let (w, o) = setup();
         let mut first = rule("a", "2", Some("DP-4"), None);
         first.enabled = false;
-        let rules = vec![first, rule("a", "1", None, Some(OutputSelector::Builtin))];
+        let rules = vec![
+            first,
+            rule("a", "1", None, Some(MonitorFilter::place(Place::Builtin))),
+        ];
         assert_eq!(rule_status(&rules, 0, &w, &o), RuleStatus::Disabled);
         assert!(matches!(
             rule_status(&rules, 1, &w, &o),

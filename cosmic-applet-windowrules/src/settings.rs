@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::apply;
 use crate::cap_exceptions::{CapException, default_cap_exceptions};
 use crate::config::{APP_ID, Config};
-use crate::editor::{self, MonitorChoice, MonitorPick, WsChoice};
+use crate::editor::{self, MonitorChoice, MonitorPick, WsChoice, WsScope};
 use crate::models::{Rule, WorkspaceTarget};
 use crate::rule_list::{self, RuleStatus};
 use crate::wayland::{
@@ -140,6 +140,10 @@ pub enum Msg {
     /// Index into `monitor_choices`.
     FormPickMonitor(usize),
     FormFollowMonitor(bool),
+    /// Index into `editor::PLACES`.
+    FormPlace(usize),
+    /// Index into `editor::ORIENTATIONS`.
+    FormOrientation(usize),
     /// Index into `ws_choices`.
     FormPickWorkspace(usize),
     FormSwitchToWorkspace(bool),
@@ -285,6 +289,22 @@ impl cosmic::Application for SettingsApp {
                 }
             }
             Msg::FormFollowMonitor(v) => self.form.follow_monitor = v,
+            Msg::FormPlace(idx) => {
+                if let (Some(MonitorPick::Matching { place, .. }), Some(v)) =
+                    (self.form.monitor.as_mut(), editor::PLACES.get(idx))
+                {
+                    *place = *v;
+                    self.refresh_labels();
+                }
+            }
+            Msg::FormOrientation(idx) => {
+                if let (Some(MonitorPick::Matching { orientation, .. }), Some(v)) =
+                    (self.form.monitor.as_mut(), editor::ORIENTATIONS.get(idx))
+                {
+                    *orientation = *v;
+                    self.refresh_labels();
+                }
+            }
             Msg::FormPickWorkspace(idx) => {
                 if let Some(c) = self.ws_choices.get(idx) {
                     self.form.workspace = Some(c.target.clone());
@@ -411,18 +431,18 @@ impl SettingsApp {
         self.monitor_choices = editor::build_monitor_choices(
             &self.outputs,
             &self.workspaces,
+            self.form.monitor.as_ref(),
             self.form.saved_monitor.as_ref(),
         );
-        let target = self.form_target();
+        let scope = self.form_scope();
         self.ws_choices =
-            editor::build_ws_choices(target, &self.workspaces, self.form.workspace.as_ref());
+            editor::build_ws_choices(scope, &self.workspaces, self.form.workspace.as_ref());
     }
 
-    fn form_target(&self) -> Option<&str> {
-        self.form
-            .monitor
-            .as_ref()
-            .and_then(|m| editor::target_output(m, &self.outputs, &self.workspaces))
+    fn form_scope(&self) -> WsScope<'_> {
+        self.form.monitor.as_ref().map_or(WsScope::Nowhere, |m| {
+            editor::ws_scope(m, &self.outputs, &self.workspaces)
+        })
     }
 
     fn save_config(&mut self) {
@@ -445,7 +465,7 @@ impl SettingsApp {
             self.status = Some(Status::error("Choose a target workspace."));
             return;
         };
-        let (target_output, output_selector) =
+        let (target_output, monitor) =
             match editor::destination_of(monitor, self.form.follow_monitor, &self.outputs) {
                 Ok(v) => v,
                 Err(e) => {
@@ -464,7 +484,7 @@ impl SettingsApp {
         let mut candidate = Rule::new(&app_id, target.clone());
         candidate.title_contains.clone_from(&title_contains);
         candidate.target_output.clone_from(&target_output);
-        candidate.output_selector.clone_from(&output_selector);
+        candidate.monitor.clone_from(&monitor);
         candidate.switch_to_workspace = self.form.switch_to_workspace;
         candidate.skip_empty_title = self.form.skip_empty_title;
 
@@ -497,7 +517,7 @@ impl SettingsApp {
                 r.title_contains = title_contains;
                 r.target = target;
                 r.target_output = target_output;
-                r.output_selector = output_selector;
+                r.monitor = monitor;
                 r.switch_to_workspace = self.form.switch_to_workspace;
                 r.skip_empty_title = self.form.skip_empty_title;
                 self.try_results.remove(&id);
@@ -741,11 +761,11 @@ impl SettingsApp {
     }
 
     fn monitor_section(&self) -> Element<'_, Msg> {
-        let selected = self
-            .form
-            .monitor
-            .as_ref()
-            .and_then(|p| self.monitor_choices.iter().position(|c| &c.pick == p));
+        let selected = self.form.monitor.as_ref().and_then(|p| {
+            self.monitor_choices
+                .iter()
+                .position(|c| c.pick.same_entry(p))
+        });
         let mut list = Column::new().spacing(10);
         for (i, c) in self.monitor_choices.iter().enumerate() {
             let label = Column::new()
@@ -756,6 +776,22 @@ impl SettingsApp {
         }
 
         let mut col = Column::new().spacing(12).push(list);
+        if let Some(MonitorPick::Matching { place, orientation }) = &self.form.monitor {
+            let place_idx = editor::PLACES.iter().position(|p| p == place);
+            let orientation_idx = editor::ORIENTATIONS.iter().position(|o| o == orientation);
+            col = col.push(
+                Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(text::body("Any monitor that is"))
+                    .push(dropdown(&editor::PLACE_LABELS, place_idx, Msg::FormPlace))
+                    .push(dropdown(
+                        &editor::ORIENTATION_LABELS,
+                        orientation_idx,
+                        Msg::FormOrientation,
+                    )),
+            );
+        }
         if let Some(MonitorPick::Port(port)) = &self.form.monitor {
             let hint = if self.form.follow_monitor {
                 "Matched by make and model, so it keeps working through a dock or another cable."
@@ -775,13 +811,17 @@ impl SettingsApp {
     }
 
     fn workspace_section(&self) -> Element<'_, Msg> {
-        let target = self.form_target();
-        let heading = match target.and_then(|t| self.outputs.iter().find(|o| o.name == t)) {
+        let scope = self.form_scope();
+        let heading = match scope
+            .monitor()
+            .and_then(|t| self.outputs.iter().find(|o| o.name == t))
+        {
             Some(o) => format!(
                 "3 · Workspace on {} ({})",
                 rule_list::output_display_name(o),
                 o.name
             ),
+            None if scope == WsScope::Everywhere => "3 · Workspace on any monitor".to_owned(),
             None => "3 · Workspace".to_owned(),
         };
         let mut col = Column::new().spacing(8);

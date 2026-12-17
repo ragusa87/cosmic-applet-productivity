@@ -10,21 +10,21 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use crate::models::{OutputSelector, Rule, WorkspaceTarget};
+use crate::models::{MonitorFilter, Rule, WorkspaceTarget};
 use crate::wayland::{OutputSnapshot, ToplevelSnapshot, WorkspaceRef, WorkspaceSnapshot};
 
 /// A rule chosen for a window, with the connector its move should target.
 #[derive(Debug, Clone, Copy)]
 pub struct Selected<'a> {
     pub rule: &'a Rule,
-    /// `None` = any output (rule has neither a selector nor `target_output`).
+    /// `None` = any output (rule has neither a filter nor `target_output`).
     pub output: Option<&'a str>,
 }
 
 /// Where a rule's move would go given the monitors connected right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolved<'a> {
-    /// Neither a selector nor `target_output`: any output.
+    /// Neither a filter nor `target_output`: any output.
     Any,
     On(&'a str),
     /// The rule's monitor isn't connected.
@@ -33,7 +33,7 @@ pub enum Resolved<'a> {
 
 /// Resolve the connector `rule` targets right now.
 ///
-/// A selector picks the matching monitor with the lowest connector name, so
+/// A filter picks the matching monitor with the lowest connector name, so
 /// the choice is stable when several fit (e.g. two portrait screens). Only
 /// monitors that currently expose a workspace count as connected, same as for
 /// `target_output`.
@@ -43,8 +43,8 @@ pub fn resolve_output<'a>(
     outputs: &'a [OutputSnapshot],
 ) -> Resolved<'a> {
     let has_workspace = |name: &str| output_has_workspace(name, workspaces);
-    if let Some(sel) = &rule.output_selector {
-        return resolve_selector(sel, workspaces, outputs).map_or(Resolved::Missing, Resolved::On);
+    if let Some(filter) = &rule.monitor {
+        return resolve_filter(filter, workspaces, outputs).map_or(Resolved::Missing, Resolved::On);
     }
     match rule.target_output.as_deref() {
         None => Resolved::Any,
@@ -53,16 +53,16 @@ pub fn resolve_output<'a>(
     }
 }
 
-/// The connector `sel` picks right now: the lowest-named connected monitor it
-/// accepts.
-pub fn resolve_selector<'a>(
-    sel: &OutputSelector,
+/// The connector `filter` picks right now: the lowest-named connected monitor
+/// it accepts.
+pub fn resolve_filter<'a>(
+    filter: &MonitorFilter,
     workspaces: &[WorkspaceSnapshot],
     outputs: &'a [OutputSnapshot],
 ) -> Option<&'a str> {
     outputs
         .iter()
-        .filter(|o| sel.matches(o) && output_has_workspace(&o.name, workspaces))
+        .filter(|o| filter.matches(o) && output_has_workspace(&o.name, workspaces))
         .map(|o| o.name.as_str())
         .min()
 }
@@ -102,7 +102,7 @@ pub fn matching_rules<'a>(rules: &'a [Rule], app_id: &str, title: &str) -> Vec<&
 /// plugged in and "workspace 1 on the laptop panel" takes over when it isn't.
 /// If none of the targets' monitors are present, fall back to the first
 /// connector-based match (best effort — the move may silently no-op). Rules
-/// with a selector never take part in that fallback: with no monitor resolved
+/// with a filter never take part in that fallback: with no monitor resolved
 /// they would carry `output: None`, which means "any monitor".
 pub fn select_rule<'a>(
     rules: &'a [Rule],
@@ -128,7 +128,7 @@ pub fn select_rule<'a>(
         .or_else(|| {
             matches
                 .iter()
-                .find(|r| r.output_selector.is_none())
+                .find(|r| r.monitor.is_none())
                 .map(|r| Selected {
                     rule: r,
                     output: r.target_output.as_deref(),
@@ -262,7 +262,7 @@ fn is_on_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{OutputSelector, WorkspaceTarget};
+    use crate::models::{MonitorFilter, Orientation, Place, WorkspaceTarget};
     use uuid::Uuid;
 
     fn rule(app: &str, output: Option<&str>) -> Rule {
@@ -276,13 +276,13 @@ mod tests {
             target_output: output.map(Into::into),
             switch_to_workspace: false,
             skip_empty_title: true,
-            output_selector: None,
+            monitor: None,
         }
     }
 
-    fn sel_rule(app: &str, sel: OutputSelector) -> Rule {
+    fn sel_rule(app: &str, filter: MonitorFilter) -> Rule {
         let mut r = rule(app, None);
-        r.output_selector = Some(sel);
+        r.monitor = Some(filter);
         r
     }
 
@@ -364,30 +364,39 @@ mod tests {
     fn selector_resolves_to_matching_connector() {
         // VS Code case: portrait monitor first, laptop panel as fallback.
         let rules = vec![
-            sel_rule("code", OutputSelector::Portrait),
-            sel_rule("code", OutputSelector::Builtin),
+            sel_rule("code", MonitorFilter::orientation(Orientation::Portrait)),
+            sel_rule("code", MonitorFilter::place(Place::Builtin)),
         ];
         let outputs = [out("DP-2", true), out("eDP-1", false)];
         let wss = [ws("DP-2"), ws("eDP-1")];
         let picked = select_rule(&rules, &wss, &outputs, "code", "x").unwrap();
-        assert_eq!(picked.rule.output_selector, Some(OutputSelector::Portrait));
+        assert_eq!(
+            picked.rule.monitor,
+            Some(MonitorFilter::orientation(Orientation::Portrait))
+        );
         assert_eq!(picked.output, Some("DP-2"));
 
         // Unplug the portrait monitor: the built-in rule takes over.
         let picked = select_rule(&rules, &wss[1..], &outputs[1..], "code", "x").unwrap();
-        assert_eq!(picked.rule.output_selector, Some(OutputSelector::Builtin));
+        assert_eq!(
+            picked.rule.monitor,
+            Some(MonitorFilter::place(Place::Builtin))
+        );
         assert_eq!(picked.output, Some("eDP-1"));
     }
 
     #[test]
     fn unmatched_selector_is_never_the_fallback() {
-        let rules = vec![sel_rule("code", OutputSelector::Portrait)];
+        let rules = vec![sel_rule(
+            "code",
+            MonitorFilter::orientation(Orientation::Portrait),
+        )];
         let outputs = [out("eDP-1", false)];
         assert!(select_rule(&rules, &[ws("eDP-1")], &outputs, "code", "x").is_none());
 
         // A connector rule after it still gets the best-effort fallback.
         let rules = vec![
-            sel_rule("code", OutputSelector::Portrait),
+            sel_rule("code", MonitorFilter::orientation(Orientation::Portrait)),
             rule("code", Some("DP-4")),
         ];
         let picked = select_rule(&rules, &[ws("eDP-1")], &outputs, "code", "x").unwrap();
@@ -396,7 +405,7 @@ mod tests {
 
     #[test]
     fn selector_picks_lowest_connector_when_several_match() {
-        let r = sel_rule("code", OutputSelector::External);
+        let r = sel_rule("code", MonitorFilter::place(Place::External));
         let outputs = [out("HDMI-A-1", false), out("DP-3", false)];
         let wss = [ws("HDMI-A-1"), ws("DP-3")];
         assert_eq!(resolve_output(&r, &wss, &outputs), Resolved::On("DP-3"));
@@ -404,7 +413,7 @@ mod tests {
 
     #[test]
     fn selector_ignores_outputs_without_workspaces() {
-        let r = sel_rule("code", OutputSelector::Portrait);
+        let r = sel_rule("code", MonitorFilter::orientation(Orientation::Portrait));
         let outputs = [out("DP-1", true)];
         assert_eq!(resolve_output(&r, &[], &outputs), Resolved::Missing);
     }
@@ -465,9 +474,12 @@ mod tests {
 
     #[test]
     fn reshuffle_follows_monitor_changes() {
-        let mut fallback = sel_rule("code", OutputSelector::Builtin);
+        let mut fallback = sel_rule("code", MonitorFilter::place(Place::Builtin));
         fallback.target = WorkspaceTarget::ByName("2".into());
-        let rules = vec![sel_rule("code", OutputSelector::Portrait), fallback];
+        let rules = vec![
+            sel_rule("code", MonitorFilter::orientation(Orientation::Portrait)),
+            fallback,
+        ];
         let outputs = [out("DP-1", true), out("eDP-1", false)];
         let laptop = [ws_named("eDP-1", "1", 0), ws_named("eDP-1", "2", 1)];
         let both = [
@@ -493,7 +505,10 @@ mod tests {
 
     #[test]
     fn reshuffle_leaves_windows_already_on_target() {
-        let rules = vec![sel_rule("code", OutputSelector::Portrait)];
+        let rules = vec![sel_rule(
+            "code",
+            MonitorFilter::orientation(Orientation::Portrait),
+        )];
         let outputs = [out("DP-1", true), out("eDP-1", false)];
         let wss = [ws_named("DP-1", "1", 0), ws_named("eDP-1", "1", 0)];
         let placed = [window("code", "DP-1", 0)];

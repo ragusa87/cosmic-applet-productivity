@@ -130,13 +130,13 @@ fn print_rules(config: &Config) {
         let status = if r.enabled { "enabled" } else { "disabled" };
         println!(
             "  [{status}] label={:?} app_id={:?} title_contains={:?} \
-             → target={} output={:?} selector={:?} switch_to_workspace={} skip_empty_title={}",
+             → target={} output={:?} monitor={:?} switch_to_workspace={} skip_empty_title={}",
             r.label,
             r.app_id,
             r.title_contains,
             r.target.display(),
             r.target_output,
-            r.output_selector,
+            r.monitor,
             r.switch_to_workspace,
             r.skip_empty_title,
         );
@@ -262,11 +262,11 @@ fn explain_decision(
 
     println!("    → {} rule(s) match this window:", competitors.len());
     for r in &competitors {
-        let avail = match (resolve_output(r, workspaces, outputs), &r.output_selector) {
-            (Resolved::On(out), Some(sel)) => format!("{} connected as {out}", sel.describe()),
+        let avail = match (resolve_output(r, workspaces, outputs), &r.monitor) {
+            (Resolved::On(out), Some(f)) => format!("{} connected as {out}", f.phrase()),
             (Resolved::On(_) | Resolved::Any, _) => "target monitor connected".to_owned(),
-            (Resolved::Missing, Some(sel)) => {
-                format!("no {} connected — rule skipped", sel.describe())
+            (Resolved::Missing, Some(f)) => {
+                format!("{} not connected — rule skipped", f.phrase())
             }
             (Resolved::Missing, None) => "target monitor NOT connected".to_owned(),
         };

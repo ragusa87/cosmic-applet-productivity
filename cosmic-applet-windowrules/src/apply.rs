@@ -27,8 +27,8 @@ pub fn apply_rule(
         WorkspaceTarget::ByIndex(i) => WorkspaceRef::Index(*i),
     };
     // Connector rules keep their legacy best-effort behaviour (the wayland
-    // thread no-ops if the monitor is absent); a selector must resolve.
-    let output = if rule.output_selector.is_some() {
+    // thread no-ops if the monitor is absent); a filter must resolve.
+    let output = if rule.monitor.is_some() {
         match crate::decide::resolve_output(rule, workspaces, outputs) {
             Resolved::On(out) => Some(out.to_owned()),
             Resolved::Any => None,
