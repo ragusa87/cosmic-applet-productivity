@@ -6,7 +6,9 @@ mod config;
 mod dbus;
 mod debug;
 mod decide;
+mod editor;
 mod models;
+mod rule_list;
 mod settings;
 mod wayland;
 

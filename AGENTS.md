@@ -33,7 +33,14 @@ AI API quota tracking, and more):
   GPL-3.0-or-later) — preserve that exception when editing this crate.
 - **`cosmic-applet-windowrules`** — KDE-style window→workspace rules,
   scoped down to "send windows matching this `app_id` to this workspace
-  on first appearance." Talks directly to `cosmic-protocols` /
+  on first appearance," plus re-placing rule-matched windows after a
+  monitor hotplug (`decide::MonitorWatch` + `reshuffle_moves`, run
+  `RESHUFFLE_SETTLE` after the connected set last changed). A rule picks
+  its monitor by connector (`target_output`) or by `models::MonitorFilter`
+  (independent place × orientation × make/model axes; empty = any
+  monitor, stored as `None`). Configs with the older single-value
+  `output_selector` are folded into `monitor` on load
+  (`models::StoredRule`). Talks directly to `cosmic-protocols` /
   `cosmic-client-toolkit` over a dedicated calloop-on-a-thread Wayland
   connection (separate from libcosmic's own connection). Uses
   `ext-foreign-toplevel-list-v1` + `zcosmic_toplevel_manager_v1::move_to_ext_workspace`,
@@ -100,8 +107,8 @@ cosmic-applet-productivity/
 └── cosmic-applet-windowrules/         # Window-Rules applet (see below)
     ├── Cargo.toml                     # depends on cosmic-protocols + cosmic-client-toolkit; NO dep on cosmic-google-common
     ├── data/                          # .desktop + workspace-grid icon
-    └── src/                           # main / app / settings / models / config /
-                                       # wayland / debug
+    └── src/                           # main / app / settings / editor / rule_list /
+                                       # models / config / wayland / debug
 ```
 
 ## Two modes, not two binaries

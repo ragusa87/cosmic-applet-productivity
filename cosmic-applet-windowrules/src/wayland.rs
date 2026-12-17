@@ -46,6 +46,49 @@ pub struct WorkspaceSnapshot {
     pub is_active: bool,
 }
 
+/// A connected monitor as reported by `wl_output`. Lets rules pick a monitor
+/// by property, since the connector name belongs to the port, not the monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputSnapshot {
+    /// Connector, e.g. `"DP-1"` or `"eDP-1"`.
+    pub name: String,
+    pub make: String,
+    pub model: String,
+    pub description: Option<String>,
+    /// Rotated by 90° or 270°.
+    pub portrait: bool,
+    /// The laptop's own panel.
+    pub builtin: bool,
+}
+
+impl OutputSnapshot {
+    fn from_info(info: &cosmic_client_toolkit::sctk::output::OutputInfo) -> Option<Self> {
+        use wl_output::Transform;
+        let name = info.name.clone()?;
+        let portrait = matches!(
+            info.transform,
+            Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+        );
+        Some(Self {
+            builtin: is_builtin_connector(&name),
+            name,
+            make: info.make.clone(),
+            model: info.model.clone(),
+            description: info.description.clone(),
+            portrait,
+        })
+    }
+}
+
+/// Linux names internal panels `eDP-*` (`LVDS-*` on older laptops, `DSI-*` on
+/// tablets and ARM devices).
+pub fn is_builtin_connector(name: &str) -> bool {
+    ["eDP", "LVDS", "DSI"].iter().any(|p| {
+        name.strip_prefix(p)
+            .is_some_and(|rest| rest.starts_with('-'))
+    })
+}
+
 /// A workspace a toplevel currently sits on, located by output and per-output
 /// index (same ordering as `WorkspaceSnapshot.index`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +160,8 @@ pub enum WlEvent {
         caps: ManagerCaps,
         workspaces: Vec<WorkspaceSnapshot>,
         toplevels: Vec<ToplevelSnapshot>,
+        /// Connected monitors, sorted by connector name.
+        outputs: Vec<OutputSnapshot>,
     },
     /// A brand new toplevel has appeared. The applet should evaluate rules.
     NewToplevel(ToplevelSnapshot),
@@ -266,7 +311,7 @@ struct AppData {
     workspace_state: WorkspaceState,
     output_state: OutputState,
     caps: ManagerCaps,
-    outputs_by_proxy: HashMap<wl_output::WlOutput, String>,
+    outputs_by_proxy: HashMap<wl_output::WlOutput, OutputSnapshot>,
     snapshots_dirty: bool,
     sent_initial: bool,
     event_tx: tokio::sync::mpsc::UnboundedSender<WlEvent>,
@@ -278,10 +323,13 @@ impl AppData {
         #[allow(clippy::mutable_key_type)] // proxy keys: see comment on collect_workspaces
         let ws_map = workspace_locations(&self.workspace_state, &self.outputs_by_proxy);
         let toplevels = collect_toplevels(&self.toplevel_info_state, &ws_map);
+        let mut outputs: Vec<OutputSnapshot> = self.outputs_by_proxy.values().cloned().collect();
+        outputs.sort_by(|a, b| a.name.cmp(&b.name));
         let _ = self.event_tx.send(WlEvent::Snapshot {
             caps: self.caps,
             workspaces,
             toplevels,
+            outputs,
         });
         self.sent_initial = true;
     }
@@ -397,7 +445,7 @@ impl AppData {
 #[allow(clippy::mutable_key_type)] // wl_output proxy has interior atomics but is used as a stable identity key
 fn collect_workspaces(
     state: &WorkspaceState,
-    outputs_by_proxy: &HashMap<wl_output::WlOutput, String>,
+    outputs_by_proxy: &HashMap<wl_output::WlOutput, OutputSnapshot>,
 ) -> Vec<WorkspaceSnapshot> {
     let groups: Vec<_> = state.workspace_groups().collect();
     let mut out = Vec::new();
@@ -410,7 +458,7 @@ fn collect_workspaces(
         let output_name = group
             .outputs
             .first()
-            .and_then(|o| outputs_by_proxy.get(o).cloned());
+            .and_then(|o| outputs_by_proxy.get(o).map(|s| s.name.clone()));
         // `pinned` is bit 0 of the cosmic v2 state bitfield. We use
         // `from_bits_truncate(1)` rather than the named `State::Pinned`
         // constant because the bindings are auto-generated and the variant
@@ -438,7 +486,7 @@ fn collect_workspaces(
 #[allow(clippy::mutable_key_type)] // proxy keys: see comment on collect_workspaces
 fn workspace_locations(
     state: &WorkspaceState,
-    outputs_by_proxy: &HashMap<wl_output::WlOutput, String>,
+    outputs_by_proxy: &HashMap<wl_output::WlOutput, OutputSnapshot>,
 ) -> HashMap<ext_workspace_handle_v1::ExtWorkspaceHandleV1, TlWorkspace> {
     let mut map = HashMap::new();
     for group in state.workspace_groups() {
@@ -450,7 +498,7 @@ fn workspace_locations(
         let output_name = group
             .outputs
             .first()
-            .and_then(|o| outputs_by_proxy.get(o).cloned());
+            .and_then(|o| outputs_by_proxy.get(o).map(|s| s.name.clone()));
         for (idx, w) in ws.iter().enumerate() {
             map.insert(
                 w.handle.clone(),
@@ -496,7 +544,7 @@ fn collect_toplevels(
 #[allow(clippy::mutable_key_type)] // wl_output proxy keys: see comment on collect_workspaces
 fn find_workspace<'a>(
     state: &'a WorkspaceState,
-    outputs_by_proxy: &HashMap<wl_output::WlOutput, String>,
+    outputs_by_proxy: &HashMap<wl_output::WlOutput, OutputSnapshot>,
     w_ref: &WorkspaceRef,
     output_filter: Option<&str>,
 ) -> Option<&'a cosmic_client_toolkit::workspace::Workspace> {
@@ -509,7 +557,7 @@ fn find_workspace<'a>(
             let group_output = group
                 .outputs
                 .first()
-                .and_then(|o| outputs_by_proxy.get(o).map(String::as_str));
+                .and_then(|o| outputs_by_proxy.get(o).map(|s| s.name.as_str()));
             if group_output != Some(filter) {
                 continue;
             }
@@ -543,16 +591,25 @@ impl ProvidesRegistryState for AppData {
     cosmic_client_toolkit::sctk::registry_handlers!(OutputState);
 }
 
+impl AppData {
+    fn record_output(&mut self, output: wl_output::WlOutput) {
+        if let Some(snap) = self
+            .output_state
+            .info(&output)
+            .as_ref()
+            .and_then(OutputSnapshot::from_info)
+        {
+            self.outputs_by_proxy.insert(output, snap);
+        }
+    }
+}
+
 impl OutputHandler for AppData {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
-        if let Some(info) = self.output_state.info(&output)
-            && let Some(name) = info.name
-        {
-            self.outputs_by_proxy.insert(output, name);
-        }
+        self.record_output(output);
         self.snapshots_dirty = true;
     }
     fn update_output(
@@ -561,11 +618,7 @@ impl OutputHandler for AppData {
         _: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        if let Some(info) = self.output_state.info(&output)
-            && let Some(name) = info.name
-        {
-            self.outputs_by_proxy.insert(output, name);
-        }
+        self.record_output(output);
         self.snapshots_dirty = true;
     }
     fn output_destroyed(
@@ -707,3 +760,18 @@ cosmic_client_toolkit::delegate_workspace!(AppData);
 // Suppress unused warning — ToplevelUserData lives behind delegate macros.
 #[allow(dead_code)]
 fn _phantom(_: ToplevelUserData, _: GlobalData) {}
+
+#[cfg(test)]
+mod tests {
+    use super::is_builtin_connector;
+
+    #[test]
+    fn builtin_connector_prefixes() {
+        assert!(is_builtin_connector("eDP-1"));
+        assert!(is_builtin_connector("LVDS-1"));
+        assert!(is_builtin_connector("DSI-1"));
+        assert!(!is_builtin_connector("DP-1"));
+        assert!(!is_builtin_connector("HDMI-A-1"));
+        assert!(!is_builtin_connector("eDPX-1"));
+    }
+}
